@@ -1250,11 +1250,15 @@ chp_sprm_dispatch! {
     /// ToggleOperand (1 byte, spra 0): hidden text.
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
         if let Some(&b) = operand.first() {
-            // [MS-DOC] §2.9.327 defines no other operand. Hidden text decides
-            // whether text is read at all, so a corrupt operand states nothing
-            // rather than being read as POI's `getCHPFlag` reads it (a
-            // high-bit value as relative), which hid whole styles.
-            // `has_ignored_vanish` reports it.
+            // [MS-DOC] §2.9.327 ToggleOperand: the value MUST be `0x00`,
+            // `0x01`, `0x80` or `0x81`, and the spec gives no meaning to any
+            // other, `0x83` and `0xFF` included. Apache POI's `getCHPFlag`
+            // and LibreOffice read any high-bit value as relative (its low
+            // bit saying whether it negates the style's value); nothing in
+            // the spec supports that, and hidden text decides whether text
+            // is read at all, so reading `0xFF` as "negate the style" hid
+            // whole styles' text. Such an operand states nothing: the text
+            // takes its style's value, and `has_ignored_vanish` reports it.
             if !is_valid_toggle(b) {
                 return;
             }

@@ -453,3 +453,82 @@ fn test_doc_deleted_paragraph_leaves_no_mark_in_the_flat_text() {
     let doc = open(&paras, &[0, 0], 13, &[0x3C, 0x08, 0x01], false);
     assert!(doc.plain_text().starts_with("\nShown last."), "{:?}", doc.plain_text());
 }
+
+/// A piece's property modifier (`Pcd.prm`, [MS-DOC] §2.9.177; here a `Prm1`
+/// naming a `Prc`, §2.9.208/§2.9.209) is part of each character's properties
+/// (§2.4.6.6) as a run's CHPX is: its `sprmCFVanish 0x01` hides the text.
+#[test]
+fn test_doc_vanish_in_a_piece_modifier_hides_the_text() {
+    let tweaks = FibTweaks {
+        piece_prc: vec![0x3C, 0x08, 0x01],
+        ..Default::default()
+    };
+    let paras = [para("Secret piece."), para("Secret too.")];
+    let doc = open_patched(&paras, &[0, 0], &style_sheet(&styles()), tweaks, |_| {});
+    for (name, text) in outputs(&doc) {
+        assert!(!text.contains("Secret"), "{name}: {text:?}");
+    }
+}
+
+/// So a relative `sprmCFVanish` in a piece modifier whose style value is
+/// unknown (no paragraph styles, or text no paragraph covers) is reported as
+/// one in a run is: it leaves the text shown and says so. Looking only at
+/// the runs' own CHPX showed the text but said nothing.
+#[test]
+fn test_doc_relative_vanish_in_a_piece_modifier_stays_visible_and_warns() {
+    let relative = || FibTweaks {
+        piece_prc: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    // lcbPlcfBtePapx (FibRgFcLcb97 at 0x0106) = 0: no paragraph properties.
+    let no_papx = |wd: &mut Vec<u8>| wd[0x0106..0x010A].copy_from_slice(&0u32.to_le_bytes());
+    // The first PAPX FKP page starts its paragraph 4 characters late.
+    let gap = |wd: &mut Vec<u8>| {
+        let at = 2 * 512;
+        let fc0 = u32::from_le_bytes(wd[at..at + 4].try_into().unwrap());
+        wd[at..at + 4].copy_from_slice(&(fc0 + 2 * 4).to_le_bytes());
+    };
+    let paras = [para("Shown flipped."), para("Styled paragraph")];
+    let stsh = style_sheet(&styles());
+    for (case, doc) in [
+        ("no paragraph styles", open_patched(&paras, &[1, 1], &stsh, relative(), no_papx)),
+        ("no style sheet", open_patched(&paras, &[1, 1], &[], relative(), |_| {})),
+        ("a gap in the PAPX", open_patched(&paras, &[1, 1], &stsh, relative(), gap)),
+    ] {
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown flipped."), "{case}: {name} hid it: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings.iter().any(|w| w.contains("relative to its style")),
+            "{case}: {warnings:?}"
+        );
+    }
+}
+
+/// A piece modifier's `sprmCFVanish` operand that is not a ToggleOperand
+/// ([MS-DOC] §2.9.327) is ignored and reported, as one in a run is.
+#[test]
+fn test_doc_corrupt_vanish_in_a_piece_modifier_is_ignored_and_warns() {
+    // No style states a corrupt operand of its own: any warning is the
+    // modifier's.
+    let stsh = style_sheet(&[Style::new(0, "Normal")]);
+    for operand in [0x83, 0xFF, 0x05] {
+        let tweaks = FibTweaks {
+            piece_prc: vec![0x3C, 0x08, operand],
+            ..Default::default()
+        };
+        let paras = [para("Shown corrupt."), para("Shown after.")];
+        let doc = open_patched(&paras, &[0, 0], &stsh, tweaks, |_| {});
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown corrupt."), "{operand:#04X} {name}: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("hidden-text operand") && w.contains("ignored")),
+            "{operand:#04X}: {warnings:?}"
+        );
+    }
+}

@@ -250,6 +250,11 @@ pub struct FibTweaks {
     pub chpx_grpprl: Vec<u8>,
     /// Runs per CHPX FKP page (`ChpxFkp.crun`); 0 writes 60.
     pub chpx_runs_per_page: usize,
+    /// A property modifier every piece names: a `Prc` ([MS-DOC] §2.9.209,
+    /// `clxt` 0x01, `cbGrpprl`, then this `grpprl`) ahead of the piece table,
+    /// and each `Pcd.prm` a `Prm1` (§2.9.208: `fComplex` set, `igrpprl` 0).
+    /// Empty: no modifier.
+    pub piece_prc: Vec<u8>,
 }
 
 /// Build a synthetic `.doc`, optionally with subdocuments and FIB tweaks.
@@ -369,7 +374,7 @@ fn build_streams(
     let text_offset = ((n + chpx_pages + FIB_PAGES) as u32) * 512;
 
     // ── 0Table stream: CLX (piece table) followed by PlcfBtePapx. ──
-    let mut table = build_clx(text_offset, total_chars, tweaks.piled_pieces);
+    let mut table = build_clx(text_offset, total_chars, tweaks.piled_pieces, &tweaks.piece_prc);
     let clx_len = table.len() as u32;
     let fc_plcf = table.len() as u32;
     table.extend_from_slice(&build_plcf_bte_papx(n, &cp_starts, text_len));
@@ -1085,10 +1090,20 @@ fn write_fib(
 }
 
 /// Build the CLX: a single Pcdt piece table of `piles` (at least one) Unicode
-/// pieces, each pointing at the same bytes and covering `text_len` characters.
-fn build_clx(text_offset: u32, text_len: u32, piles: usize) -> Vec<u8> {
+/// pieces, each pointing at the same bytes and covering `text_len` characters,
+/// each naming the property modifier `prc` when it is not empty.
+fn build_clx(text_offset: u32, text_len: u32, piles: usize, prc: &[u8]) -> Vec<u8> {
     let piles = piles.max(1) as u32;
     let mut clx = Vec::new();
+    // Prm1 (fComplex = 1, igrpprl = 0) naming the one Prc, or no modifier.
+    let prm: u16 = if prc.is_empty() {
+        0
+    } else {
+        clx.push(0x01); // Prc marker
+        clx.extend_from_slice(&(prc.len() as i16).to_le_bytes()); // cbGrpprl
+        clx.extend_from_slice(prc);
+        1
+    };
     clx.push(0x02); // Pcdt marker
     clx.extend_from_slice(&(4 * (piles + 1) + 8 * piles).to_le_bytes()); // PlcPcd size
     for i in 0..=piles {
@@ -1097,7 +1112,7 @@ fn build_clx(text_offset: u32, text_len: u32, piles: usize) -> Vec<u8> {
     for _ in 0..piles {
         clx.extend_from_slice(&0u16.to_le_bytes()); // PCD: unused u16
         clx.extend_from_slice(&text_offset.to_le_bytes()); // fc (byte offset in WordDocument)
-        clx.extend_from_slice(&0u16.to_le_bytes()); // PCD: prm u16
+        clx.extend_from_slice(&prm.to_le_bytes()); // PCD: prm u16
     }
     clx
 }
