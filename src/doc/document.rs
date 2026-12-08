@@ -417,7 +417,7 @@ impl DocDocument {
         let char_styles = CharStyles::new(&styles, para_styles.as_deref());
         work_warnings.push_all(
             crate::options::DamageKind::Recovered,
-            hidden_text_warnings(&styles, &chpx_runs, char_styles),
+            hidden_text_warnings(&styles, &chpx_runs, &pieces, char_styles),
         );
 
         // Deleted revision-mark text (`sprmCFRMarkDel`) and hidden text
@@ -1272,7 +1272,7 @@ fn embedded_word_main_text<R: Read + Seek>(
         None
     };
     let char_styles = CharStyles::new(&styles, para_styles.as_deref());
-    for warning in hidden_text_warnings(&styles, &chpx_runs, char_styles) {
+    for warning in hidden_text_warnings(&styles, &chpx_runs, &pieces, char_styles) {
         notes.push(warning);
     }
     let excluded =
@@ -1303,33 +1303,38 @@ struct EmbeddedRead {
     notes: Vec<String>,
 }
 
-/// What could not be decided about hidden text: a style whose
-/// `sprmCFVanish` operand is not a ToggleOperand ([MS-DOC] §2.9.327), whose
-/// text is shown; and runs whose relative operand (`0x80`/`0x81`) needs a
-/// style value that could not be read, which are shown too.
+/// What could not be decided about hidden text: styles and runs whose
+/// `sprmCFVanish` operand is not a ToggleOperand ([MS-DOC] §2.9.327), which is
+/// ignored; and runs whose relative operand (`0x80`/`0x81`) needs a style
+/// value that could not be read, which are shown.
 fn hidden_text_warnings(
     styles: &[super::styles::StyleDef],
     runs: &[FkpRun],
+    pieces: &[Piece],
     char_styles: CharStyles,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let corrupt = styles
-        .iter()
-        .filter(|s| {
-            s.own_vanish
-                .is_some_and(|op| !super::sprm::is_valid_toggle(op))
-        })
-        .count();
-    if corrupt > 0 {
+    let corrupt_styles = styles.iter().filter(|s| s.own_vanish_ignored).count();
+    if corrupt_styles > 0 {
         out.push(format!(
-            "{corrupt} style(s) state a hidden-text operand (sprmCFVanish) that is not a valid \
-             ToggleOperand; their text is shown"
+            "{corrupt_styles} style(s) state a hidden-text operand (sprmCFVanish) that is not a \
+             valid ToggleOperand; it is ignored, and their text takes the hidden-text value of \
+             the style they are based on"
         ));
     }
-    if !char_styles.resolves_relative_vanish() && super::chpx::has_relative_vanish(runs) {
+    let corrupt_runs = super::chpx::count_ignored_vanish(runs);
+    if corrupt_runs > 0 {
+        out.push(format!(
+            "{corrupt_runs} character run(s) state a hidden-text operand (sprmCFVanish) that is \
+             not a valid ToggleOperand; it is ignored, and their text takes the hidden-text \
+             value of its style"
+        ));
+    }
+    if super::chpx::relative_vanish_unresolved(runs, pieces, char_styles) {
         out.push(
             "hidden text marked relative to its style could not be resolved, because the \
-             paragraph styles or the style sheet could not be read; that text is shown"
+             style sheet or the paragraph styles could not be read, or no paragraph covers it; \
+             that text is shown"
                 .to_string(),
         );
     }
