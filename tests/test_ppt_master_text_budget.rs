@@ -1,7 +1,8 @@
 //! A legacy `.ppt` master's static text copied onto each slide that shows it
 //! ([MS-PPT] `SlideAtom.slideFlags.fMasterObjects`) is charged to the text
-//! budget like any copy; a copy that does not fit is left out of that slide
-//! alone, never the slide's own text.
+//! budget like any copy, after every slide's own text: a copy, fitting or
+//! not, never costs a slide its own text, and one that does not fit is left
+//! out of that slide alone.
 //!
 //! Its own file: it changes the process-wide text limit, which the other
 //! `.ppt` tests read without the limit lock.
@@ -110,6 +111,44 @@ fn test_ppt_master_copy_past_the_budget_keeps_later_slides() {
     ] {
         assert!(text.contains("Slide 3!!"), "{name}: {text:?}");
         assert_eq!(text.matches(MASTER_STATIC).count(), 1, "{name}: {text:?}");
+    }
+    assert!(
+        ir.metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("set_max_text_chars")),
+        "{:?}",
+        ir.metadata.warnings
+    );
+}
+
+/// Every slide's own text is charged before any copy of the master's text,
+/// so even a copy that fits never takes a later slide's own text off the
+/// budget. Charging each slide's copies right after its own text let the
+/// first slide's copy leave too little for the second slide.
+#[test]
+fn test_ppt_master_copy_that_fits_never_costs_a_later_slide_its_text() {
+    let mut limits = LimitScope::new();
+    let second = "b".repeat(100);
+    // Both slides' own text fit, with 20 characters to spare: less than a
+    // copy of the master's text, which fits after the first slide's alone.
+    limits.set(max_text_chars, set_max_text_chars, "S1".len() + second.len() + 20);
+    let deck = PptBuilder {
+        slides: vec![on_master("S1"), on_master(&second)],
+        masters: vec![text_shape(4, MASTER_STATIC, &[])], // Tx_TYPE_OTHER
+        ..Default::default()
+    };
+    let doc = Document::from_reader(Cursor::new(deck.build()), DocumentFormat::Ppt).unwrap();
+    let ir = doc.to_ir();
+    assert_eq!(ir.sections.len(), 2, "{:#?}", ir.sections);
+    assert_eq!(texts(&ir.sections[0].elements), ["S1"]);
+    assert_eq!(texts(&ir.sections[1].elements), [second.as_str()]);
+    for (name, text) in [
+        ("plain_text", doc.plain_text()),
+        ("markdown", doc.to_markdown()),
+    ] {
+        assert!(text.contains(&second), "{name}: {text:?}");
+        assert!(!text.contains(MASTER_STATIC), "{name}: {text:?}");
     }
     assert!(
         ir.metadata
