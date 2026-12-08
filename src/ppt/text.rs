@@ -100,10 +100,12 @@ impl TextRun {
             && matches!(self.placeholder_role.as_deref(), Some("hdr" | "ftr" | "dt"))
     }
 
-    /// What one more copy of this run costs the text budget: its text, and
-    /// the formatting and link records copied with it.
+    /// What one more copy of this run costs the text budget: its text and
+    /// the line end every rendering gives it, and the formatting and link
+    /// records copied with it.
     fn copy_cost(&self) -> usize {
         self.text.len()
+            + 1
             + self.hyperlink.as_ref().map_or(0, String::len)
             + self.placeholder_role.as_ref().map_or(0, String::len)
             + self.char_formats.len() * std::mem::size_of::<CharFormatSpan>()
@@ -187,6 +189,11 @@ pub struct DeckText {
     /// text budget); reaches `Metadata::warnings`. Empty for an ordinary
     /// deck.
     pub notices: Vec<String>,
+    /// Per slide, how many of its runs, from the first, are its own text:
+    /// the rest are copies (header and footer, master, the notes page's
+    /// header and footer) and its notes. Empty when the deck was read
+    /// without the persist directory, which makes no copies.
+    pub own_runs: Vec<usize>,
 }
 
 /// Extract the deck's slide text (resolved as described on
@@ -219,7 +226,12 @@ fn extract_deck_text_with_budget(
             // heuristics below rather than committing to it — if they also
             // come up empty, this was the right answer all along, and the
             // resolved slides are kept.
-            if !deck.slides.is_empty() && deck.slides.iter().any(|s| !s.text_runs.is_empty()) {
+            // A deck the text budget cut is committed to: the weaker paths
+            // do not keep its rule, and would read the slides it left out.
+            let cut = deck.notices.contains(&text_budget.notice());
+            if cut
+                || (!deck.slides.is_empty() && deck.slides.iter().any(|s| !s.text_runs.is_empty()))
+            {
                 let mut deck = deck;
                 deck.notices.extend(downrev_budget.notices());
                 return deck;
@@ -232,6 +244,12 @@ fn extract_deck_text_with_budget(
         resolved.notices.push(text_budget.notice());
     }
     resolved.notices.extend(downrev_budget.notices());
+    // The weaker paths make no copies: every run of their slides is own.
+    let own_runs = if slides.is_empty() {
+        resolved.own_runs
+    } else {
+        Vec::new()
+    };
     DeckText {
         slides: if slides.is_empty() {
             resolved.slides
@@ -242,6 +260,7 @@ fn extract_deck_text_with_budget(
         // directory; the weaker paths cannot tell, so they add none.
         master_text: resolved.master_text,
         notices: resolved.notices,
+        own_runs,
     }
 }
 
@@ -488,8 +507,6 @@ fn extract_slides_via_persist(
     let fonts = font_collection(&doc_children);
 
     let mut slides = Vec::new();
-    // Per slide: its `SlideId` and `SlideAtom.notesIdRef`, to attach notes.
-    let mut slide_links: Vec<(u32, Option<u32>)> = Vec::new();
     // The static text of each master a slide shows, by `masterId`, read
     // once however many slides show it; and every distinct such text, once,
     // in first-use order (`DeckText::master_text`).
@@ -526,9 +543,49 @@ fn extract_slides_via_persist(
                     .filter_map(|e| Some((dir.resolve(e.persist_id_ref)?, RT_NOTES))),
             ),
     );
+
+    // Speaker notes: the `NotesListWithTextContainer` lists every notes
+    // page; a slide names its own through `SlideAtom.notesIdRef` (matching
+    // the notes entry's `SlidePersistAtom.slideId`, [MS-PPT]
+    // `NotesIdRef`), and each notes page names its slide through
+    // `NotesAtom.slideIdRef` — used when the slide's reference is absent.
+    // The pages are listed here without their text: a page's text is read
+    // only for a slide that names it, so a page no slide kept names (an
+    // orphan, or a cut slide's) costs nothing.
+    let mut notes_pages: Vec<(SlideListEntry, bool)> = Vec::new();
+    let mut by_notes_id: HashMap<u32, usize> = HashMap::new();
+    let mut by_slide_id: HashMap<u32, usize> = HashMap::new();
+    if let Some(notes_entries) = notes_entries {
+        let mut notes_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for entry in notes_entries {
+            if let Some(offset) = dir.resolve(entry.persist_id_ref) {
+                if !notes_offsets.insert(offset) {
+                    aliased_entries += 1;
+                    continue;
+                }
+            }
+            let Some((slide_id_ref, follows_master)) =
+                notes_page_atom(stream, dir, entry.persist_id_ref, &claims)
+            else {
+                continue;
+            };
+            let page = notes_pages.len();
+            if let Some(sid) = slide_id_ref {
+                by_slide_id.entry(sid).or_insert(page);
+            }
+            by_notes_id.entry(entry.slide_id).or_insert(page);
+            notes_pages.push((entry, follows_master));
+        }
+    }
+
     let mut slides_cut_by_budget = false;
-    // Per slide kept: what is copied onto it (header/footer, master).
+    // Per slide kept: what is copied onto it (header/footer, master), and
+    // the notes page it names.
     let mut copy_links = Vec::new();
+    let mut slide_notes: Vec<Option<usize>> = Vec::new();
+    let mut own_runs = Vec::new();
+    // Each notes page's own runs, read once however many slides name it.
+    let mut notes_runs: HashMap<usize, Vec<TextRun>> = HashMap::new();
     for entry in slide_entries {
         let offset = dir.resolve(entry.persist_id_ref);
         if !slide_offsets.insert(offset) {
@@ -539,6 +596,13 @@ fn extract_slides_via_persist(
             // Counted in `claims.refused`.
             continue;
         }
+        // A slide's own text is its shapes' and its notes page's, read and
+        // charged before any copy is made (below), so no copy ever costs a
+        // slide its own text. It is read against a copy of the budget: the
+        // slides read so far stay, and the first whose own text does not
+        // fit, and the rest, are left out without spending what the slides
+        // kept leave for their copies.
+        let mut trial = *text_budget;
         let (slide, links) = resolve_slide(
             stream,
             dir,
@@ -547,81 +611,78 @@ fn extract_slides_via_persist(
             &entry.outline_texts,
             &hyperlinks,
             &ole_objects,
-            text_budget,
+            &mut trial,
             downrev_budget,
             &claims,
         );
-        // Every slide's own text is read and charged before any copy is made
-        // (below), so no copy ever costs a slide its own text. The slides
-        // read so far stay; the one whose own text does not fit, and the
-        // rest, are left out.
-        if text_budget.exhausted() {
+        let notes = links
+            .notes_id_ref
+            .filter(|&id| id != 0)
+            .and_then(|id| by_notes_id.get(&id))
+            .or_else(|| by_slide_id.get(&entry.slide_id))
+            .copied();
+        // A rendering ends each of the slide's runs with a line and sets the
+        // slide off from the one before with another: charged too.
+        let line_ends = slide.text_runs.len() + 1;
+        let mut fits = trial.fits(line_ends) && trial.charge(line_ends);
+        if let (true, Some(page)) = (fits, notes) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = notes_runs.entry(page) {
+                // Read against a scratch copy: what a page costs is charged
+                // below, for every slide that names it.
+                let mut scratch = trial;
+                let (page_entry, _) = &notes_pages[page];
+                let runs = read_notes_runs(
+                    stream,
+                    dir,
+                    page_entry.persist_id_ref,
+                    &page_entry.outline_texts,
+                    &hyperlinks,
+                    &ole_objects,
+                    &mut scratch,
+                    &claims,
+                );
+                // A page that runs past what is left does not fit, and the
+                // deck ends here; its cut-short text is never kept.
+                fits = !scratch.exhausted();
+                if fits {
+                    slot.insert(runs);
+                }
+            }
+            // Many slides can name one notes page; each gets a copy, charged
+            // as its own text.
+            let cost = notes_runs.get(&page).map_or(0, |runs| copy_cost(runs));
+            fits = fits && trial.fits(cost) && trial.charge(cost);
+        }
+        if !fits {
             slides_cut_by_budget = true;
             break;
         }
+        *text_budget = trial;
+        own_runs.push(slide.text_runs.len());
         slides.push(slide);
-        slide_links.push((entry.slide_id, links.notes_id_ref));
         copy_links.push(links);
-    }
-
-    // Speaker notes: the `NotesListWithTextContainer` lists every notes
-    // page; a slide names its own through `SlideAtom.notesIdRef` (matching
-    // the notes entry's `SlidePersistAtom.slideId`, [MS-PPT]
-    // `NotesIdRef`), and each notes page names its slide through
-    // `NotesAtom.slideIdRef` — used when the slide's reference is absent.
-    // Each notes page's runs, with its furniture when it shows its master;
-    // read, like the slides' own text, before any copy is made.
-    let mut by_notes_id: HashMap<u32, Vec<TextRun>> = HashMap::new();
-    let mut by_slide_id: HashMap<u32, Vec<TextRun>> = HashMap::new();
-    if let Some(notes_entries) = notes_entries {
-        let mut notes_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for entry in notes_entries {
-            if let Some(offset) = dir.resolve(entry.persist_id_ref) {
-                if !notes_offsets.insert(offset) {
-                    aliased_entries += 1;
-                    continue;
-                }
-            }
-            let Some((mut runs, slide_id_ref, follows_master)) = resolve_notes(
-                stream,
-                dir,
-                entry.persist_id_ref,
-                &entry.outline_texts,
-                &hyperlinks,
-                &ole_objects,
-                text_budget,
-                &claims,
-            ) else {
-                continue;
-            };
-            if follows_master {
-                runs.extend(notes_furniture.iter().cloned());
-            }
-            if let Some(sid) = slide_id_ref {
-                by_slide_id.entry(sid).or_insert_with(|| runs.clone());
-            }
-            by_notes_id.entry(entry.slide_id).or_insert(runs);
-        }
+        slide_notes.push(notes);
     }
 
     // Then the copies, in slide order: each slide's header and footer, its
-    // master's text and its notes page, each charged only when it fits what
-    // the slides' own text left, and one that does not fit left off its
-    // slide alone, without spending the rest of the budget.
-    for ((slide, links), &(slide_id, notes_id_ref)) in
-        slides.iter_mut().zip(&copy_links).zip(&slide_links)
-    {
+    // master's text and its notes page's header and footer, each charged
+    // only when it fits what the slides' own text left, and one that does
+    // not fit left off its slide alone, without spending the rest of the
+    // budget.
+    for ((slide, links), notes) in slides.iter_mut().zip(&copy_links).zip(&slide_notes) {
         let hf_texts = links
             .headers_footers
             .as_deref()
             .unwrap_or(&deck_headers_footers);
         for text in hf_texts {
-            // Every slide gets a copy of the deck's header/footer text.
-            if !text_budget.fits(text.len()) {
+            // Every slide gets a copy of the deck's header/footer text, with
+            // its line end.
+            let cost = text.len() + 1;
+            if !text_budget.fits(cost) {
                 slides_cut_by_budget = true;
                 continue;
             }
-            text_budget.charge(text.len());
+            text_budget.charge(cost);
             slide.text_runs.push(TextRun {
                 text_type: TextType::Other,
                 text: text.clone(),
@@ -660,7 +721,10 @@ fn extract_slides_via_persist(
                         &ole_objects,
                         &mut trial_budget,
                     );
-                    if trial_budget.exhausted() {
+                    // Each run's line end is charged too.
+                    if trial_budget.exhausted()
+                        || !(trial_budget.fits(runs.len()) && trial_budget.charge(runs.len()))
+                    {
                         slides_cut_by_budget = true;
                         master_runs.insert(master_id, Vec::new());
                         Vec::new()
@@ -681,15 +745,19 @@ fn extract_slides_via_persist(
             };
             slide.text_runs.extend(runs);
         }
-        let notes = notes_id_ref
-            .filter(|&id| id != 0)
-            .and_then(|id| by_notes_id.get(&id))
-            .or_else(|| by_slide_id.get(&slide_id));
-        if let Some(runs) = notes {
-            // Many slides can name one notes page; each gets a copy.
-            if text_budget.fits(copy_cost(runs)) {
-                text_budget.charge(copy_cost(runs));
-                slide.text_runs.extend(runs.iter().cloned());
+        let Some(page) = *notes else { continue };
+        // The notes page's own text, charged with the slide's.
+        slide
+            .text_runs
+            .extend(notes_runs.get(&page).into_iter().flatten().cloned());
+        // Its header and footer, when it shows its Notes Master's objects: a
+        // copy of the Notes Master's, like the slide's own header and footer.
+        if notes_pages.get(page).is_some_and(|(_, follows)| *follows) && !notes_furniture.is_empty()
+        {
+            let cost = copy_cost(&notes_furniture);
+            if text_budget.fits(cost) {
+                text_budget.charge(cost);
+                slide.text_runs.extend(notes_furniture.iter().cloned());
             } else {
                 slides_cut_by_budget = true;
             }
@@ -733,6 +801,7 @@ fn extract_slides_via_persist(
         slides,
         master_text,
         notices,
+        own_runs,
     })
 }
 
@@ -1113,20 +1182,16 @@ fn slide_list_entries(list: &[u8]) -> Vec<SlideListEntry> {
     entries
 }
 
-/// Resolve one notes page: its `Notes` container's `Tx_TYPE_NOTES` text
-/// (the notes body — not the page's slide image or date/number
-/// placeholders), and the `NotesAtom.slideIdRef` of the slide it belongs
-/// to. `None` when the container does not resolve.
-fn resolve_notes(
+/// The `NotesAtom` ([MS-PPT]) of the notes page at `persist_id_ref`: the
+/// `slideIdRef` of the slide it belongs to, and whether the page shows its
+/// Notes Master's objects (`slideFlags.fMasterObjects`). `None` when the
+/// container does not resolve.
+fn notes_page_atom(
     stream: &[u8],
     dir: &PersistDirectory,
     persist_id_ref: u32,
-    outline_texts: &[TextRun],
-    hyperlinks: &HashMap<u32, String>,
-    ole_objects: &HashMap<u32, OleObjectInfo>,
-    budget: &mut crate::limits::TextBudget,
     claims: &ContainerClaims,
-) -> Option<(Vec<TextRun>, Option<u32>, bool)> {
+) -> Option<(Option<u32>, bool)> {
     let offset = dir.resolve(persist_id_ref)?;
     if !claims.claim(offset) {
         return None;
@@ -1147,6 +1212,29 @@ fn resolve_notes(
         .as_ref()
         .and_then(|r| r.data.get(4))
         .is_some_and(|flags| flags & 0x01 != 0);
+    Some((slide_id_ref, follows_master))
+}
+
+/// The `Tx_TYPE_NOTES` text of the notes page at `persist_id_ref` (the notes
+/// body — not the page's slide image or date/number placeholders), read
+/// against `budget`; empty when the container does not resolve.
+fn read_notes_runs(
+    stream: &[u8],
+    dir: &PersistDirectory,
+    persist_id_ref: u32,
+    outline_texts: &[TextRun],
+    hyperlinks: &HashMap<u32, String>,
+    ole_objects: &HashMap<u32, OleObjectInfo>,
+    budget: &mut crate::limits::TextBudget,
+    claims: &ContainerClaims,
+) -> Vec<TextRun> {
+    let Some(children) = dir
+        .resolve(persist_id_ref)
+        .filter(|&offset| claims.claim(offset))
+        .and_then(|offset| bounded_container_children(stream, offset, RT_NOTES))
+    else {
+        return Vec::new();
+    };
     let mut runs = Vec::new();
     extract_shape_text_in(
         &children,
@@ -1163,7 +1251,7 @@ fn resolve_notes(
         budget,
     );
     runs.retain(|r| r.text_type == TextType::Notes && !r.text.trim().is_empty());
-    Some((runs, slide_id_ref, follows_master))
+    runs
 }
 
 /// Which `Slide` and `Notes` containers may be read.
@@ -2517,7 +2605,7 @@ mod tests {
             text: "Footer".into(),
             ..Default::default()
         };
-        assert_eq!(copy_cost(std::slice::from_ref(&plain)), "Footer".len());
+        assert_eq!(copy_cost(std::slice::from_ref(&plain)), "Footer\n".len());
         let formatted = TextRun {
             para_formats: vec![
                 ParaFormatSpan {

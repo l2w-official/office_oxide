@@ -136,6 +136,9 @@ pub struct PptSlide {
     /// does not show its notes master's shapes (set by default, as
     /// PowerPoint writes it).
     pub notes_hide_master_objects: bool,
+    /// Write the notes page as an orphan: its `NotesAtom.slideIdRef` names
+    /// no slide and the slide does not link it, so it belongs to no slide.
+    pub notes_orphan: bool,
 }
 
 /// A deck to write.
@@ -255,7 +258,9 @@ impl PptBuilder {
             if s.follow_master_objects {
                 sa[20] |= 0x01; // fMasterObjects
             }
-            if let (Some((_, nid)), true) = (notes_ids[i], s.link_notes_from_slide) {
+            if let (Some((_, nid)), true) =
+                (notes_ids[i], s.link_notes_from_slide && !s.notes_orphan)
+            {
                 sa[16..20].copy_from_slice(&nid.to_le_bytes());
             }
             let mut children = atom(RT_SLIDE_ATOM, 2, &sa);
@@ -264,7 +269,8 @@ impl PptBuilder {
             stream.extend(container(RT_SLIDE, 0, &children));
             if let (Some((npid, _)), Some(text)) = (notes_ids[i], &s.notes) {
                 // NotesAtom ([MS-PPT]): slideIdRef, slideFlags, unused.
-                let mut na = sid.to_le_bytes().to_vec();
+                let slide_id_ref = if s.notes_orphan { 0 } else { sid };
+                let mut na = slide_id_ref.to_le_bytes().to_vec();
                 // slideFlags: fMasterObjects is bit 0 ([MS-PPT] SlideFlags).
                 na.extend_from_slice(&[u8::from(!s.notes_hide_master_objects), 0, 0, 0]);
                 let mut nc = atom(RT_NOTES_ATOM, 1, &na);
