@@ -60,9 +60,8 @@ impl PptxDocument {
     /// Slides are separated by `\n\n---\n\n`.
     ///
     /// Text placed directly on a slide layout or master (outside
-    /// placeholders) follows the slides once, in a section titled
-    /// [`super::layout::MASTER_TEXT_SECTION_TITLE`]; see the
-    /// [`super::layout`] module.
+    /// placeholders) is part of each slide that shows it, after the slide's
+    /// own text; see the [`super::layout`] module.
     pub fn plain_text(&self) -> String {
         let _scale = crate::limits::InputSizeScope::new(self.input_bytes);
         let _text_scope = crate::limits::begin_copied_text_budget();
@@ -97,19 +96,6 @@ impl PptxDocument {
         // copied into the output once per frame; past the copied-text budget
         // a frame's text is left out.
         parts.extend(crate::limits::copied_text_notice());
-        let master: Vec<String> = self
-            .master_static_bodies()
-            .into_iter()
-            .map(|(body, _)| plain_text_from_body(body))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if !master.is_empty() {
-            parts.push(format!(
-                "{}\n\n{}",
-                super::layout::MASTER_TEXT_SECTION_TITLE,
-                master.join("\n\n")
-            ));
-        }
         parts.join("\n\n---\n\n")
     }
 
@@ -139,7 +125,14 @@ impl PptxDocument {
         let mut parts = Vec::new();
         for (_, text) in &entries {
             if !text.is_empty() {
-                parts.push(text.as_str());
+                parts.push(text.clone());
+            }
+        }
+        // The layout and master static text the slide shows, after its own.
+        for (body, _) in self.slide_static_bodies(index) {
+            let text = plain_text_from_body(body);
+            if !text.is_empty() {
+                parts.push(text);
             }
         }
 
@@ -167,8 +160,8 @@ impl PptxDocument {
 
     /// Convert the entire presentation to markdown.
     ///
-    /// Layout and master static text follows the slides once, as for
-    /// [`Self::plain_text`].
+    /// Layout and master static text is part of each slide that shows it,
+    /// as for [`Self::plain_text`].
     pub fn to_markdown(&self) -> String {
         let _scale = crate::limits::InputSizeScope::new(self.input_bytes);
         let _text_scope = crate::limits::begin_copied_text_budget();
@@ -197,25 +190,7 @@ impl PptxDocument {
         // A picture's link target is copied into the output once per picture;
         // past the copied-text budget the picture is named without it.
         parts.extend(crate::limits::copied_text_notice());
-        let mut out = parts.join("\n\n");
-        let master: Vec<String> = self
-            .master_static_bodies()
-            .into_iter()
-            .map(|(body, _)| markdown_from_body(body))
-            .filter(|md| !md.is_empty())
-            .collect();
-        if !master.is_empty() {
-            // Set off from the slides by a rule, as the IR renderer
-            // separates sections.
-            if !out.is_empty() {
-                out.push_str("\n\n---\n\n");
-            }
-            out.push_str("## ");
-            out.push_str(super::layout::MASTER_TEXT_SECTION_TITLE);
-            out.push_str("\n\n");
-            out.push_str(&master.join("\n\n"));
-        }
-        out
+        parts.join("\n\n")
     }
 
     /// Convert a single slide to markdown by index.
@@ -258,6 +233,14 @@ impl PptxDocument {
         for (_, md) in &entries {
             if !md.is_empty() {
                 result.push_str(md);
+                result.push_str("\n\n");
+            }
+        }
+        // The layout and master static text the slide shows, after its own.
+        for (body, _) in self.slide_static_bodies(index) {
+            let md = markdown_from_body(body);
+            if !md.is_empty() {
+                result.push_str(&md);
                 result.push_str("\n\n");
             }
         }

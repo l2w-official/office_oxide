@@ -77,6 +77,20 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
             convert_shape(shape, &mut elements, pictures);
         }
 
+        // The layout and master static text the slide shows (ECMA-376 Part 1
+        // §19.3.1.38 `showMasterSp`), after its own
+        // shapes and through the same conversion, so the direct markdown
+        // renderer and this one agree (see `pptx::layout`). Every slide's
+        // copy is charged to the copied-text budget, as shared notes are.
+        for (body, _) in doc.slide_static_bodies(slide_index) {
+            let mut converted = Vec::new();
+            convert_text_body(body, &mut converted);
+            let chars = serde_json::to_vec(&converted).map_or(usize::MAX, |v| v.len());
+            if !converted.is_empty() && crate::limits::charge_copied_text(chars) {
+                elements.extend(converted);
+            }
+        }
+
         // Propagate slide background colour to the section so the
         // PDF renderer can paint a full-slide rectangle before laying
         // down shapes.
@@ -158,27 +172,6 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
         .and_then(|c| c.title.clone())
         .filter(|t| !t.is_empty())
         .or_else(|| sections.first().and_then(|s| s.title.clone()));
-
-    // Layout and master static text, once per deck, after the slides (see
-    // `pptx::layout`) — through the same conversion as slide text, so the
-    // direct markdown renderer and this one agree.
-    let mut master_elements = Vec::new();
-    for (body, _) in doc.master_static_bodies() {
-        convert_text_body(body, &mut master_elements);
-    }
-    if !master_elements.is_empty() {
-        sections.push(Section {
-            title: Some(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE.to_string()),
-            elements: master_elements,
-            break_type: if sections.is_empty() {
-                SectionBreakType::Continuous
-            } else {
-                SectionBreakType::NextPage
-            },
-            page_setup: page_setup.clone(),
-            ..Default::default()
-        });
-    }
 
     // Pictures left without their bytes by the image budget: said in the last
     // slide as well as in the metadata, as the spreadsheet conversion does.

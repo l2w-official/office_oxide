@@ -843,14 +843,13 @@ fn test_presentation_default_text_style_is_the_last_layer() {
     assert_eq!(r.font_size_hundredths_pt, Some(1800));
 }
 
-/// Text placed directly on a layout or master is available per slide,
-/// honouring `showMasterSp`. It is not any one slide's text: the slide's
-/// own text excludes it, and the document carries it once, after the
-/// slides. (This used to assert it was absent from `plain_text()`
-/// altogether, the python-pptx default; that dropped text Apache POI/Tika
-/// extract and PowerPoint shows on every slide.)
+/// Text placed directly on a layout or master is drawn on each slide that
+/// shows it, honouring `showMasterSp` (ECMA-376 Part 1 §19.3.1.38), so it is
+/// part of that slide's text, after the slide's own. (This used to assert it
+/// was absent from `plain_text()` altogether, the python-pptx default; that
+/// dropped text Apache POI/Tika extract and PowerPoint shows on every slide.)
 #[test]
-fn test_layout_and_master_static_text_is_available_but_not_slide_text() {
+fn test_layout_and_master_static_text_is_part_of_the_slide_showing_it() {
     let doc = styled_deck("").open();
     assert_eq!(doc.layouts.len(), 1);
     assert_eq!(doc.masters.len(), 1);
@@ -858,8 +857,14 @@ fn test_layout_and_master_static_text_is_available_but_not_slide_text() {
     assert_eq!(doc.slides[0].layout_index, Some(0));
     assert_eq!(doc.layouts[0].master_index, Some(0));
     assert_eq!(doc.static_text_for_slide(0), vec!["ACME CONFIDENTIAL", "MASTER FOOTER"]);
-    assert!(!doc.slide_plain_text(0).unwrap().contains("ACME"), "not slide text");
-    assert_eq!(doc.plain_text().matches("ACME").count(), 1, "once per document");
+    let own = doc.slide_plain_text(0).unwrap();
+    assert!(own.contains("ACME CONFIDENTIAL") && own.contains("MASTER FOOTER"), "{own}");
+    assert!(
+        own.find("TITLE").unwrap() < own.find("ACME").unwrap(),
+        "after the slide's own text: {own}"
+    );
+    assert!(doc.slide_to_markdown(0).unwrap().contains("MASTER FOOTER"));
+    assert_eq!(doc.plain_text().matches("ACME").count(), 1, "one slide, one copy");
     assert_eq!(doc.master_static_text(), vec!["ACME CONFIDENTIAL", "MASTER FOOTER"]);
     // The layout's prompt text is not static text.
     assert!(
@@ -870,6 +875,7 @@ fn test_layout_and_master_static_text_is_available_but_not_slide_text() {
 
     let hidden = styled_deck(r#"showMasterSp="0""#).open();
     assert!(hidden.static_text_for_slide(0).is_empty());
+    assert!(!hidden.slide_plain_text(0).unwrap().contains("ACME"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,42 +1030,54 @@ fn text_surfaces(doc: &Document) -> [(&'static str, String); 5] {
     ]
 }
 
-/// Static text on the layout and master is drawn on every slide using
-/// them, and reference extractors (Apache POI/Tika) include it. It is
-/// surfaced once per deck — never once per slide — in a trailing
-/// "Slide Master" section, identically on every surface; an identical
-/// line on both the layout and the master appears once. Placeholder
-/// prompts on the layout and master never appear.
+/// The text of IR section `i`, as the IR's plain text renders it.
+fn section_text(ir: &office_oxide::ir::DocumentIR, i: usize) -> String {
+    office_oxide::ir::DocumentIR {
+        sections: vec![ir.sections[i].clone()],
+        ..Default::default()
+    }
+    .plain_text()
+}
+
+/// Static text on the layout and master is drawn on every slide that shows
+/// them, and reference extractors (Apache POI/Tika) include it. Each slide
+/// carries it, after its own text, on every surface; the deck keeps one
+/// section per slide, with no section of its own for the master. An
+/// identical line on both the layout and the master appears once per slide.
+/// Placeholder prompts on the layout and master never appear.
 #[test]
-fn test_pptx_master_and_layout_static_text_appear_once_and_prompts_never() {
+fn test_pptx_master_and_layout_static_text_is_on_each_slide_and_prompts_never() {
     let doc = master_text_deck(&["", ""], "").document();
     for (name, text) in text_surfaces(&doc) {
         for line in ["LAYOUT STATIC", "MASTER STATIC", "SHARED LINE"] {
-            assert_eq!(text.matches(line).count(), 1, "{name}: {line}\n{text}");
+            assert_eq!(text.matches(line).count(), 2, "{name}: {line}\n{text}");
         }
         assert!(!text.contains(PROMPT), "{name}: {text}");
         assert!(!text.contains("Second level"), "{name}: {text}");
+        assert!(!text.contains("Slide Master"), "{name}: {text}");
         assert!(text.contains("OWN TEXT 1") && text.contains("OWN TEXT 2"), "{name}: {text}");
     }
     let ir = doc.to_ir();
-    assert_eq!(ir.sections.len(), 3, "two slides plus the master section");
-    assert_eq!(ir.sections[2].title.as_deref(), Some("Slide Master"));
-    // The direct and IR markdown render the master section identically.
+    assert_eq!(ir.sections.len(), 2, "one section per slide");
+    for (i, own) in ["OWN TEXT 1", "OWN TEXT 2"].into_iter().enumerate() {
+        let text = section_text(&ir, i);
+        assert!(text.find(own).unwrap() < text.find("LAYOUT STATIC").unwrap(), "{text}");
+        for line in ["LAYOUT STATIC", "SHARED LINE", "MASTER STATIC"] {
+            assert_eq!(text.matches(line).count(), 1, "slide {}: {line}\n{text}", i + 1);
+        }
+    }
+    // The direct and IR markdown render a slide's static text identically.
     let tail = |md: String| {
-        md[md.find("## Slide Master").unwrap()..]
-            .trim_end()
-            .to_string()
+        let from = md.find("LAYOUT STATIC").unwrap();
+        let to = md.find("MASTER STATIC").unwrap() + "MASTER STATIC".len();
+        md[from..to].to_string()
     };
     assert_eq!(tail(doc.to_markdown()), tail(ir.to_markdown()));
-    assert_eq!(
-        tail(doc.to_markdown()),
-        "## Slide Master\n\nLAYOUT STATIC\n\nSHARED LINE\n\nMASTER STATIC"
-    );
+    assert_eq!(tail(doc.to_markdown()), "LAYOUT STATIC\n\nSHARED LINE\n\nMASTER STATIC");
 }
 
 /// Slides that hide the master's shapes (`<p:sld showMasterSp="0">`,
-/// ECMA-376 Part 1 §19.3.1.38) show neither layout nor master static text;
-/// when every slide does, the deck has no master section.
+/// ECMA-376 Part 1 §19.3.1.38) show neither layout nor master static text.
 #[test]
 fn test_pptx_static_text_is_absent_when_every_slide_hides_master_shapes() {
     let doc = master_text_deck(&[r#"showMasterSp="0""#, r#"showMasterSp="0""#], "").document();
@@ -1076,13 +1094,17 @@ fn test_pptx_static_text_is_absent_when_every_slide_hides_master_shapes() {
     assert_eq!(doc.to_ir().sections.len(), 2);
 }
 
-/// One slide showing the master's shapes is enough.
+/// Only the slide that shows the master's shapes carries them.
 #[test]
-fn test_pptx_static_text_is_kept_when_one_slide_shows_master_shapes() {
+fn test_pptx_static_text_is_only_on_the_slide_that_shows_master_shapes() {
     let doc = master_text_deck(&[r#"showMasterSp="0""#, ""], "").document();
     for (name, text) in text_surfaces(&doc) {
         assert_eq!(text.matches("MASTER STATIC").count(), 1, "{name}: {text}");
     }
+    let ir = doc.to_ir();
+    assert_eq!(ir.sections.len(), 2);
+    assert!(!section_text(&ir, 0).contains("MASTER STATIC"));
+    assert!(section_text(&ir, 1).contains("MASTER STATIC"));
 }
 
 /// A layout with `showMasterSp="0"` keeps its own static text but hides
@@ -1091,8 +1113,8 @@ fn test_pptx_static_text_is_kept_when_one_slide_shows_master_shapes() {
 fn test_pptx_layout_hiding_master_shapes_keeps_only_layout_static_text() {
     let doc = master_text_deck(&["", ""], r#"showMasterSp="0""#).document();
     for (name, text) in text_surfaces(&doc) {
-        assert_eq!(text.matches("LAYOUT STATIC").count(), 1, "{name}: {text}");
-        assert_eq!(text.matches("SHARED LINE").count(), 1, "{name}: {text}");
+        assert_eq!(text.matches("LAYOUT STATIC").count(), 2, "{name}: {text}");
+        assert_eq!(text.matches("SHARED LINE").count(), 2, "{name}: {text}");
         assert!(!text.contains("MASTER STATIC"), "{name}: {text}");
     }
 }
