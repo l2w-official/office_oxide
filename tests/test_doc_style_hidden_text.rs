@@ -532,3 +532,60 @@ fn test_doc_corrupt_vanish_in_a_piece_modifier_is_ignored_and_warns() {
         );
     }
 }
+
+/// The warning counts the runs and the distinct piece modifiers that carry
+/// an operand no ToggleOperand has, each by its own name. Many pieces can
+/// name one modifier ([MS-DOC] §2.9.177 `Prm1` indexes one `Prc`): it was
+/// counted once per piece, under one figure shared with the runs.
+#[test]
+fn test_doc_corrupt_vanish_warning_counts_runs_and_distinct_modifiers() {
+    let stsh = style_sheet(&[Style::new(0, "Normal")]);
+    let paras = [para("Shown corrupt."), para("Shown after.")];
+    let corrupt_warning = |doc: &Document| {
+        warnings(doc)
+            .into_iter()
+            .find(|w| w.contains("hidden-text operand") && w.contains("ignored"))
+            .unwrap_or_default()
+    };
+    // Three pieces naming one modifier: one modifier.
+    let tweaks = FibTweaks {
+        piece_prc: vec![0x3C, 0x08, 0x83],
+        piled_pieces: 3,
+        ..Default::default()
+    };
+    let w = corrupt_warning(&open_patched(&paras, &[0, 0], &stsh, tweaks, |_| {}));
+    assert!(w.starts_with("1 piece modifier(s) state"), "{w:?}");
+    assert!(!w.contains("run(s)"), "{w:?}");
+    // Runs and a modifier: each counted under its own name.
+    let tweaks = FibTweaks {
+        piece_prc: vec![0x3C, 0x08, 0x83],
+        chpx_runs: 2,
+        chpx_grpprl: vec![0x3C, 0x08, 0xFF],
+        ..Default::default()
+    };
+    let w = corrupt_warning(&open_patched(&paras, &[0, 0], &stsh, tweaks, |_| {}));
+    assert!(w.starts_with("2 character run(s) and 1 piece modifier(s) state"), "{w:?}");
+}
+
+/// A piece modifier whose `sprmCFVanish` operand is a ToggleOperand
+/// (`0x00`, `0x01`, or `0x80`/`0x81` relative to styles that can be read)
+/// states something: no warning names it.
+#[test]
+fn test_doc_valid_vanish_in_a_piece_modifier_does_not_warn() {
+    // Every style that states a valid operand, or none.
+    let stsh = style_sheet(&styles()[..6]);
+    for operand in [0x00u8, 0x01, 0x80, 0x81] {
+        let tweaks = FibTweaks {
+            piece_prc: vec![0x3C, 0x08, operand],
+            ..Default::default()
+        };
+        let paras = [para("Alpha."), para("Beta.")];
+        let doc = open_patched(&paras, &[0, 0], &stsh, tweaks, |_| {});
+        let w = warnings(&doc);
+        assert!(
+            !w.iter()
+                .any(|w| w.contains("sprmCFVanish") || w.contains("relative to its style")),
+            "{operand:#04X}: {w:?}"
+        );
+    }
+}
