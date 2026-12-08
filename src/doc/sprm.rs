@@ -966,10 +966,6 @@ pub struct ChpProps {
     /// grpprl carried, `None` when it carried none. `0x80`/`0x81` are relative
     /// to the style's value (§2.9.327), which only the style sheet knows.
     pub vanish_operand: Option<u8>,
-    /// A `sprmCFVanish` (0x083C) operand that is not a ToggleOperand
-    /// ([MS-DOC] §2.9.327) was ignored: it states nothing, so the text keeps
-    /// the hidden-text value it had. Kept only to report the damage.
-    pub vanish_ignored: bool,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
     /// `sprmCFSmallCaps` (0x083A): displayed in small capitals.
@@ -1016,7 +1012,6 @@ impl ChpProps {
             ftc_other: None,
             istd_char: None,
             vanish_operand: None,
-            vanish_ignored: false,
             ..self.clone()
         }
     }
@@ -1259,8 +1254,8 @@ chp_sprm_dispatch! {
             // whether text is read at all, so a corrupt operand states nothing
             // rather than being read as POI's `getCHPFlag` reads it (a
             // high-bit value as relative), which hid whole styles.
+            // `has_ignored_vanish` reports it.
             if !is_valid_toggle(b) {
-                props.vanish_ignored = true;
                 return;
             }
             // `0x80`/`0x81` are relative to the style's value ([MS-DOC]
@@ -1368,6 +1363,16 @@ pub fn apply_chp_grpprl(props: &mut ChpProps, grpprl: &[u8]) {
 /// Unknown SPRMs are ignored. An empty `grpprl` yields the default
 /// (all-false) `ChpProps`, which classifies the run as ordinary,
 /// non-revision-marked text.
+/// Whether a character `grpprl` holds a `sprmCFVanish` (0x083C, [MS-DOC]
+/// §2.6.1) whose operand is not a ToggleOperand (§2.9.327): one
+/// [`extract_chp_props`] ignores, reported as damage. Kept out of
+/// [`ChpProps`], which is stored once per character run.
+pub(crate) fn has_ignored_vanish(grpprl: &[u8]) -> bool {
+    parse_grpprl(grpprl).iter().any(|sprm| {
+        sprm.opcode == 0x083C && sprm.operand.first().is_some_and(|&b| !is_valid_toggle(b))
+    })
+}
+
 pub fn extract_chp_props(grpprl: &[u8]) -> ChpProps {
     let mut props = ChpProps::default();
     for sprm in parse_grpprl(grpprl) {
@@ -2356,9 +2361,9 @@ mod tests {
         for corrupt in [0x02, 0x05, 0x7F, 0x82, 0x83, 0xFF] {
             assert_eq!(with(&[0x3C, 0x08, corrupt]), (false, None), "{corrupt:#04X}");
             assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, corrupt]), (true, Some(0x01)));
-            assert!(extract_chp_props(&[0x3C, 0x08, corrupt]).vanish_ignored);
+            assert!(has_ignored_vanish(&[0x3C, 0x08, 0x01, 0x3C, 0x08, corrupt]));
         }
-        assert!(!extract_chp_props(&[0x3C, 0x08, 0x81]).vanish_ignored);
+        assert!(!has_ignored_vanish(&[0x3C, 0x08, 0x81, 0x3C, 0x08, 0x00]));
         // sprmCIstd, sprmCPlain and sprmCMajority reset it to the style's.
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x30, 0x4A, 0x01, 0x00]), (false, None));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x33, 0x2A, 0x00]), (false, None));

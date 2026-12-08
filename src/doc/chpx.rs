@@ -80,7 +80,7 @@ pub(crate) fn has_relative_vanish(runs: &[FkpRun]) -> bool {
 /// ([MS-DOC] §2.9.327), which states nothing and is ignored.
 pub(crate) fn count_ignored_vanish(runs: &[FkpRun]) -> usize {
     runs.iter()
-        .filter(|r| extract_chp_props(&r.grpprl).vanish_ignored)
+        .filter(|r| super::sprm::has_ignored_vanish(&r.grpprl))
         .count()
 }
 
