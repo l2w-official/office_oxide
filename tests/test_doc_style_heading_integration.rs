@@ -599,6 +599,7 @@ fn test_cyclic_and_over_deep_base_chains_give_no_level_and_a_warning() {
         outline: None,
         kind: 1,
         ftc: None,
+        vanish: None,
     });
 
     let (doc, found) = document_with_styles(&styles, &[0, 1, 2, 3]);

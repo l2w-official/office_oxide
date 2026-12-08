@@ -5,26 +5,45 @@
 // never gets that far. This target builds a well-formed one-to-four paragraph
 // `.doc` in code and hands the fuzzer's bytes in as the style sheet itself,
 // plus the paragraphs' style indexes, so every run reaches the STSH parser, the
-// `istdBase` walk and the heading resolution. None may panic, overflow or hang;
-// a malformed sheet must degrade to "no style" and a warning.
+// `istdBase` walk and the heading resolution. Optional character runs carry a
+// fuzzed CHPX (a character style, hidden-text operands), so the hidden-text
+// resolution through paragraph and character styles is reached too. None may
+// panic, overflow or hang; a malformed sheet must degrade to "no style" and a
+// warning.
 #[path = "../../tests/common/mod.rs"]
 mod common;
 
 use std::io::Cursor;
 
-use common::{Para, build_doc_with_styles};
+use common::{FibTweaks, Para, build_doc_from_streams, build_streams_with_styles};
 use libfuzzer_sys::fuzz_target;
 use office_oxide::{Document, DocumentFormat};
 
 const TEXTS: [&str; 4] = ["Introduction.", "Second Heading", "Third Heading", "Fourth Heading"];
 
 fuzz_target!(|data: &[u8]| {
-    // byte 0: paragraph count (1-4); then one little-endian u16 istd each; the
-    // rest is the style sheet.
-    let Some((&count, rest)) = data.split_first() else {
+    // byte 0: paragraph count (1-4) in its low two bits, and in the other six
+    // the number of one-character CHPX runs from the start of the text (0:
+    // none); with runs, the next byte is the length (at most 32) of the CHPX
+    // they share, then the CHPX itself; then one little-endian u16 istd per
+    // paragraph; the rest is the style sheet.
+    let Some((&head, mut rest)) = data.split_first() else {
         return;
     };
-    let n = usize::from(count % 4) + 1;
+    let n = usize::from(head % 4) + 1;
+    let runs = usize::from(head >> 2);
+    let mut chpx = Vec::new();
+    if runs > 0 {
+        let Some((&len, tail)) = rest.split_first() else {
+            return;
+        };
+        let len = usize::from(len % 33);
+        if tail.len() < len {
+            return;
+        }
+        chpx = tail[..len].to_vec();
+        rest = &tail[len..];
+    }
     if rest.len() < 2 * n {
         return;
     }
@@ -40,7 +59,13 @@ fuzz_target!(|data: &[u8]| {
             grpprl: Vec::new(),
         })
         .collect();
-    let bytes = build_doc_with_styles(&paras, &istds, stsh);
+    let tweaks = FibTweaks {
+        chpx_runs: runs,
+        chpx_grpprl: chpx,
+        ..Default::default()
+    };
+    let (word_doc, table) = build_streams_with_styles(&paras, &istds, stsh, tweaks);
+    let bytes = build_doc_from_streams(&word_doc, &table);
     if let Ok(doc) = Document::from_reader(Cursor::new(bytes), DocumentFormat::Doc) {
         let _ = doc.plain_text();
         let _ = doc.to_markdown();

@@ -20,8 +20,40 @@
 //!
 //! The `grpprl` is decoded by [`super::sprm::extract_chp_props`].
 
+use std::collections::HashMap;
+
 use super::piece_table::Piece;
-use super::sprm::{ChpProps, extract_chp_props};
+use super::sprm::{ChpProps, extract_chp_props, toggle};
+use super::styles::{StyleDef, style_vanish};
+
+/// What the character properties of a run inherit from the style sheet: the
+/// styles, and the paragraph style of each stretch of the main text.
+///
+/// [MS-DOC] §2.4.6.1 builds a character's properties from its paragraph's
+/// style, then its character style (`sprmCIstd`), then its own CHPX. Only the
+/// hidden-text flag (`sprmCFVanish`) is resolved through the styles here: it
+/// decides which text is read at all.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CharStyles<'a> {
+    styles: &'a [StyleDef],
+    /// `(cp_start, cp_end, istd)` of each paragraph, as
+    /// `papx::paragraph_style_ranges` returns them.
+    paragraphs: &'a [(u32, u32, u16)],
+}
+
+impl<'a> CharStyles<'a> {
+    pub(crate) fn new(styles: &'a [StyleDef], paragraphs: &'a [(u32, u32, u16)]) -> Self {
+        Self { styles, paragraphs }
+    }
+
+    /// No style sheet: every run's own CHPX alone decides.
+    pub(crate) fn none() -> Self {
+        Self {
+            styles: &[],
+            paragraphs: &[],
+        }
+    }
+}
 
 /// A character-run descriptor recovered from a CHPX FKP page.
 #[derive(Debug, Clone)]
@@ -159,14 +191,16 @@ fn extract_chpx_grpprl(page: &[u8], word_off: usize) -> Vec<u8> {
 /// — the caller (`document.rs`) also needs those same runs for
 /// [`resolve_chp_segments`] and must not re-walk the whole
 /// CHPX FKP once per consumer.
-pub fn resolve_excluded_cp_ranges_from_runs(
+pub(crate) fn resolve_excluded_cp_ranges_from_runs(
     runs: &[FkpRun],
     pieces: &[Piece],
     text_len: u32,
+    styles: CharStyles,
 ) -> Vec<(u32, u32)> {
     // Through `resolve_chp_cp_runs`, so a piece modifier that deletes or
-    // hides a piece's text counts as well as the run's own CHPX.
-    let mut deleted: Vec<(u32, u32)> = resolve_chp_cp_runs(runs, pieces)
+    // hides a piece's text counts as well as the run's own CHPX, and a style
+    // that hides it as well.
+    let mut deleted: Vec<(u32, u32)> = resolve_chp_cp_runs(runs, pieces, styles)
         .into_iter()
         .filter(|(_, _, props)| props.is_excluded())
         .map(|(a, b, _)| (a.min(text_len), b.min(text_len)))
@@ -256,7 +290,14 @@ pub fn resolve_chp_segments(
 /// decode each one's `ChpProps` once, and sort by `cp_start` — the
 /// document-level precomputation [`resolve_chp_segments`] relies on to stay
 /// linear instead of doing this per paragraph.
-pub fn resolve_chp_cp_runs(runs: &[FkpRun], pieces: &[Piece]) -> Vec<(u32, u32, ChpProps)> {
+///
+/// Each run's hidden-text flag is then resolved through `styles` (see
+/// [`apply_style_vanish`]).
+pub(crate) fn resolve_chp_cp_runs(
+    runs: &[FkpRun],
+    pieces: &[Piece],
+    styles: CharStyles,
+) -> Vec<(u32, u32, ChpProps)> {
     let fc_index = super::papx::PieceFcIndex::new(pieces);
     let mut out: Vec<(u32, u32, ChpProps)> = runs
         .iter()
@@ -269,7 +310,77 @@ pub fn resolve_chp_cp_runs(runs: &[FkpRun], pieces: &[Piece]) -> Vec<(u32, u32, 
         })
         .collect();
     out.sort_unstable_by_key(|&(s, _, _)| s);
-    apply_piece_prms(out, pieces)
+    apply_style_vanish(apply_piece_prms(out, pieces), styles)
+}
+
+/// Resolve each run's hidden-text flag through the style sheet ([MS-DOC]
+/// §2.4.6.1): the paragraph style's value (with its `istdBase` chain), then
+/// the character style's (`sprmCIstd`) over it, then the run's own
+/// `sprmCFVanish`, whose `0x80`/`0x81` operands are relative to that style
+/// value (§2.9.339).
+///
+/// A paragraph style can hide text no CHPX run covers, so the result covers
+/// the paragraphs as well as the runs, split wherever either changes.
+/// Returns `runs` untouched when no style states hidden text: the flag each
+/// run decoded alone, against a style that shows, is then already right.
+fn apply_style_vanish(
+    runs: Vec<(u32, u32, ChpProps)>,
+    styles: CharStyles,
+) -> Vec<(u32, u32, ChpProps)> {
+    if styles.styles.iter().all(|s| s.own_vanish.is_none()) {
+        return runs;
+    }
+    let mut paragraphs: Vec<(u32, u32, u16)> = styles
+        .paragraphs
+        .iter()
+        .copied()
+        .filter(|(a, b, _)| b > a)
+        .collect();
+    paragraphs.sort_unstable_by_key(|&(a, _, _)| a);
+    let mut bounds: Vec<u32> = runs
+        .iter()
+        .flat_map(|&(a, b, _)| [a, b])
+        .chain(paragraphs.iter().flat_map(|&(a, b, _)| [a, b]))
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    // The covering range of `cp`: the last one starting at or before it, if
+    // it reaches past `cp`. Overlaps only come from a malformed file; the
+    // later-starting range then wins, as in `resolve_chp_segments`.
+    fn covering<T>(ranges: &[(u32, u32, T)], cp: u32) -> Option<&T> {
+        let after = ranges.partition_point(|&(a, _, _)| a <= cp);
+        let (_, end, value) = ranges.get(after.checked_sub(1)?)?;
+        (cp < *end).then_some(value)
+    }
+
+    let mut cache: HashMap<(Option<u16>, Option<u16>), bool> = HashMap::new();
+    let mut out: Vec<(u32, u32, ChpProps)> = Vec::with_capacity(runs.len());
+    for pair in bounds.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let run = covering(&runs, a);
+        let para = covering(&paragraphs, a).copied();
+        if run.is_none() && para.is_none() {
+            continue;
+        }
+        let mut props = run.cloned().unwrap_or_default();
+        let style_hidden = *cache.entry((para, props.istd_char)).or_insert_with(|| {
+            let from_paragraph = para.is_some_and(|istd| style_vanish(styles.styles, istd, false));
+            match props.istd_char {
+                Some(istd) => style_vanish(styles.styles, istd, from_paragraph),
+                None => from_paragraph,
+            }
+        });
+        props.vanish = match props.vanish_operand {
+            Some(operand) => toggle(operand, style_hidden),
+            None => style_hidden,
+        };
+        match out.last_mut() {
+            Some(last) if last.1 == a && last.2 == props => last.1 = b,
+            _ => out.push((a, b, props)),
+        }
+    }
+    out
 }
 
 /// Layer each piece's own property modifier (`Pcd.prm`, resolved into
@@ -436,7 +547,7 @@ mod tests {
         plc.extend_from_slice(&0u32.to_le_bytes()); // page 0
 
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
-        let deleted = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6);
+        let deleted = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
         assert_eq!(deleted, vec![(3, 6)]);
 
         // Hidden text (sprmCFVanish = 1) is excluded the same way: Word
@@ -445,7 +556,7 @@ mod tests {
         page[400] = vanish_grpprl.len() as u8;
         page[401..401 + vanish_grpprl.len()].copy_from_slice(&vanish_grpprl);
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
-        let hidden = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6);
+        let hidden = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
         assert_eq!(hidden, vec![(3, 6)]);
     }
 
@@ -467,7 +578,7 @@ mod tests {
             fc_end: 0x800 + 12,
             grpprl: vec![0x36, 0x08, 0x01],
         }];
-        let cp_runs = resolve_chp_cp_runs(&runs, &pieces);
+        let cp_runs = resolve_chp_cp_runs(&runs, &pieces, CharStyles::none());
         let at = |cp: u32| {
             cp_runs
                 .iter()
@@ -477,7 +588,10 @@ mod tests {
         };
         assert!(at(0).bold && at(0).italic && !at(0).vanish);
         assert!(at(4).vanish && at(4).italic && !at(4).bold);
-        assert_eq!(resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6), vec![(3, 6)]);
+        assert_eq!(
+            resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none()),
+            vec![(3, 6)]
+        );
     }
 
     /// `resolve_chp_segments` decodes each `FkpRun`'s own `grpprl` via
@@ -508,7 +622,8 @@ mod tests {
             fc_end: 0x800 + 10 * 2,
             grpprl: bold_grpprl(),
         }];
-        let segs = resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces), 0, 10);
+        let segs =
+            resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces, CharStyles::none()), 0, 10);
         assert_eq!(
             segs,
             vec![(
@@ -532,7 +647,8 @@ mod tests {
             fc_end: 0x800 + 7 * 2,
             grpprl: bold_grpprl(),
         }];
-        let segs = resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces), 0, 10);
+        let segs =
+            resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces, CharStyles::none()), 0, 10);
         assert_eq!(
             segs,
             vec![
@@ -560,7 +676,8 @@ mod tests {
             fc_end: 0x800 + 18 * 2,
             grpprl: bold_grpprl(),
         }];
-        let segs = resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces), 0, 10);
+        let segs =
+            resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces, CharStyles::none()), 0, 10);
         assert_eq!(segs, vec![(0, 10, ChpProps::default())]);
     }
 
@@ -584,7 +701,8 @@ mod tests {
                 grpprl: Vec::new(),
             },
         ];
-        let segs = resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces), 0, 10);
+        let segs =
+            resolve_chp_segments(&resolve_chp_cp_runs(&runs, &pieces, CharStyles::none()), 0, 10);
         // Total coverage must be exactly [0,10) with no gaps or overlaps.
         let mut cursor = 0u32;
         for &(s, e, _) in &segs {
@@ -612,7 +730,7 @@ mod tests {
                 grpprl: bold_grpprl(),
             },
         ];
-        let cp_runs = resolve_chp_cp_runs(&runs, &pieces);
+        let cp_runs = resolve_chp_cp_runs(&runs, &pieces, CharStyles::none());
         assert_eq!(cp_runs.len(), 2);
         assert_eq!((cp_runs[0].0, cp_runs[0].1), (0, 3));
         assert!(cp_runs[0].2.bold);
@@ -643,7 +761,7 @@ mod tests {
                 },
             })
             .collect();
-        let cp_runs = resolve_chp_cp_runs(&runs, &pieces);
+        let cp_runs = resolve_chp_cp_runs(&runs, &pieces, CharStyles::none());
 
         let start = std::time::Instant::now();
         for p in 0..2_000u32 {
