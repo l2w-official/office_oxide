@@ -250,6 +250,13 @@ pub struct FibTweaks {
     pub chpx_grpprl: Vec<u8>,
     /// Runs per CHPX FKP page (`ChpxFkp.crun`); 0 writes 60.
     pub chpx_runs_per_page: usize,
+    /// The CP the first of those runs starts at (0: the start of the text),
+    /// so a run can lie in a subdocument.
+    pub chpx_first_cp: u32,
+    /// Further paragraphs, beyond the main text's, as `(cp_start, cp_end,
+    /// istd)` in the whole character space: each gets its own PAPX FKP page,
+    /// so a subdocument's paragraph can carry a style.
+    pub story_paragraphs: Vec<(u32, u32, u16)>,
 }
 
 /// Build a synthetic `.doc`, optionally with subdocuments and FIB tweaks.
@@ -366,23 +373,33 @@ fn build_streams(
         tweaks.chpx_runs_per_page
     };
     let chpx_pages = tweaks.chpx_runs.div_ceil(chpx_runs_per_page);
-    let text_offset = ((n + chpx_pages + FIB_PAGES) as u32) * 512;
+    // Pages: the FIB, one PAPX page per main paragraph, one per story
+    // paragraph, then the CHPX pages.
+    let papx_pages = n + tweaks.story_paragraphs.len();
+    let text_offset = ((papx_pages + chpx_pages + FIB_PAGES) as u32) * 512;
+    let chpx_fc = |k: usize| text_offset + 2 * (tweaks.chpx_first_cp + k as u32);
 
     // ── 0Table stream: CLX (piece table) followed by PlcfBtePapx. ──
     let mut table = build_clx(text_offset, total_chars, tweaks.piled_pieces);
     let clx_len = table.len() as u32;
     let fc_plcf = table.len() as u32;
-    table.extend_from_slice(&build_plcf_bte_papx(n, &cp_starts, text_len));
+    let mut papx_starts = cp_starts.clone();
+    papx_starts.extend(tweaks.story_paragraphs.iter().map(|&(a, _, _)| a));
+    let papx_end = tweaks
+        .story_paragraphs
+        .last()
+        .map_or(text_len, |&(_, b, _)| b);
+    table.extend_from_slice(&build_plcf_bte_papx(papx_pages, &papx_starts, papx_end));
     let lcb_plcf = (table.len() as u32) - fc_plcf;
     // PlcBteChpx: `chpx_pages + 1` FCs, then one page number per page.
     let fc_chpx = table.len() as u32;
     if chpx_pages > 0 {
         for page in 0..=chpx_pages {
-            let cp = (page * chpx_runs_per_page).min(tweaks.chpx_runs) as u32;
-            table.extend_from_slice(&(text_offset + 2 * cp).to_le_bytes());
+            let k = (page * chpx_runs_per_page).min(tweaks.chpx_runs);
+            table.extend_from_slice(&chpx_fc(k).to_le_bytes());
         }
         for page in 0..chpx_pages {
-            table.extend_from_slice(&((FIB_PAGES + n + page) as u32).to_le_bytes());
+            table.extend_from_slice(&((FIB_PAGES + papx_pages + page) as u32).to_le_bytes());
         }
     }
     let lcb_chpx = table.len() as u32 - fc_chpx;
@@ -474,8 +491,7 @@ fn build_streams(
             let crun = (tweaks.chpx_runs - first).min(chpx_runs_per_page);
             let mut buf = [0u8; 512];
             for k in 0..=crun {
-                let fc = text_offset + 2 * (first + k) as u32;
-                buf[4 * k..4 * k + 4].copy_from_slice(&fc.to_le_bytes());
+                buf[4 * k..4 * k + 4].copy_from_slice(&chpx_fc(first + k).to_le_bytes());
             }
             // The Chpx (a size byte, then the list) sits after the offsets, at
             // an even byte; every run names it.
@@ -486,7 +502,7 @@ fn build_streams(
                 buf[4 * (crun + 1) + k] = (at / 2) as u8;
             }
             buf[511] = crun as u8;
-            let off = (FIB_PAGES + n + page) * 512;
+            let off = (FIB_PAGES + papx_pages + page) * 512;
             word_doc[off..off + 512].copy_from_slice(&buf);
         }
     }
@@ -509,6 +525,11 @@ fn build_streams(
         let istd = istds.get(i).copied().unwrap_or(0);
         let page = build_fkp_page(fc0, fc1, &p.grpprl, istd);
         let off = (i + FIB_PAGES) * 512;
+        word_doc[off..off + 512].copy_from_slice(&page);
+    }
+    for (j, &(cp0, cp1, istd)) in tweaks.story_paragraphs.iter().enumerate() {
+        let page = build_fkp_page(text_offset + 2 * cp0, text_offset + 2 * cp1, &[], istd);
+        let off = (FIB_PAGES + n + j) * 512;
         word_doc[off..off + 512].copy_from_slice(&page);
     }
     word_doc[text_offset as usize..text_offset as usize + text_bytes.len()]
@@ -665,6 +686,18 @@ pub fn build_streams_with_styles(
     tweaks: FibTweaks,
 ) -> (Vec<u8>, Vec<u8>) {
     build_streams(paras, &Subdocs::default(), tweaks, istds, stsh)
+}
+
+/// As [`build_streams_with_styles`], with subdocuments after the main text.
+#[allow(dead_code)]
+pub fn build_streams_with_styles_and_subdocs(
+    paras: &[Para],
+    istds: &[u16],
+    stsh: &[u8],
+    subdocs: &Subdocs,
+    tweaks: FibTweaks,
+) -> (Vec<u8>, Vec<u8>) {
+    build_streams(paras, subdocs, tweaks, istds, stsh)
 }
 
 /// A spec-conformant STSH ([MS-DOC] §2.7.1 / §2.9.274) holding `styles` in
