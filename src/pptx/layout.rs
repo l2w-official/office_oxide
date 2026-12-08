@@ -29,7 +29,7 @@ use super::{PptxDocument, slide::extract_plain_text_from_body};
 /// Title of the trailing section that used to carry a deck's master and
 /// layout static text, once per document.
 #[deprecated(
-    since = "0.1.17",
+    since = "0.1.18",
     note = "no rendering has a trailing master section any more: master and layout static \
             text is part of each slide that shows it (see `PptxDocument::static_text_for_slide`)"
 )]
