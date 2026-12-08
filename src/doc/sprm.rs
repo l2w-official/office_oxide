@@ -880,17 +880,31 @@ pub fn extract_pap_props(grpprl: &[u8]) -> PapProps {
     props
 }
 
-/// Decode a ToggleOperand ([MS-DOC] §2.9.339) against the value in force:
+/// Decode a ToggleOperand ([MS-DOC] §2.9.327) against the value in force:
 /// `0x00` off, `0x01` on, `0x80` the value in force (the style's), `0x81`
-/// its negation — POI's `getFlag`. Reading every non-zero operand as *on*
-/// turned `0x80` ("same as the style") runs bold, italic or hidden.
+/// its negation. Reading every non-zero operand as *on* turned `0x80` ("same
+/// as the style") runs bold, italic or hidden.
+///
+/// No other value is valid. As Apache POI's `getCHPFlag` reads them, one
+/// with the high bit set is relative (its low bit says whether it negates)
+/// and any other is *off*: a corrupt operand never turns a property on.
 pub(crate) fn toggle(operand: u8, current: bool) -> bool {
     match operand {
-        0x00 => false,
-        0x80 => current,
-        0x81 => !current,
-        _ => true,
+        0x01 => true,
+        op if is_relative_toggle(op) => current ^ (op & 0x01 != 0),
+        _ => false,
     }
+}
+
+/// Whether a ToggleOperand ([MS-DOC] §2.9.327) is relative to the style's
+/// value (`0x80`/`0x81`, and the high-bit values [`toggle`] reads as them).
+pub(crate) fn is_relative_toggle(operand: u8) -> bool {
+    operand & 0x80 != 0
+}
+
+/// Whether a ToggleOperand is one [MS-DOC] §2.9.327 defines.
+pub(crate) fn is_valid_toggle(operand: u8) -> bool {
+    matches!(operand, 0x00 | 0x01 | 0x80 | 0x81)
 }
 
 /// Character-property flags distilled from a CHP grpprl (`sgc` == 2).
@@ -944,7 +958,7 @@ pub struct ChpProps {
     pub vanish: bool,
     /// The last `sprmCFVanish` (0x083C, [MS-DOC] §2.6.1) ToggleOperand the
     /// grpprl carried, `None` when it carried none. `0x80`/`0x81` are relative
-    /// to the style's value (§2.9.339), which only the style sheet knows.
+    /// to the style's value (§2.9.327), which only the style sheet knows.
     pub vanish_operand: Option<u8>,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
@@ -961,6 +975,13 @@ pub struct ChpProps {
 }
 
 impl ChpProps {
+    /// Forget the hidden-text flag the list stated so far: the run takes its
+    /// style's value again (`sprmCIstd`, `sprmCPlain`, `sprmCMajority`).
+    fn reset_vanish_to_style(&mut self) {
+        self.vanish = false;
+        self.vanish_operand = None;
+    }
+
     /// The run's vertical alignment: `sprmCIss` when present; otherwise a
     /// non-zero `sprmCHpsPos` raise/lower, the closest thing the IR has to
     /// a baseline offset.
@@ -1120,11 +1141,29 @@ chp_sprm_dispatch! {
     }
 
     /// Unsigned 2-byte integer (spra 2): the `istd` of the character style
-    /// the run applies ([MS-DOC] §2.6.1).
+    /// the run applies ([MS-DOC] §2.6.1). The run's properties are first
+    /// reset to its paragraph style's, so a hidden-text operand earlier in
+    /// the same list no longer counts.
     "sprmCIstd" @ "2.6.1" => [0x4A30] (props, operand) {
         if operand.len() >= 2 {
             props.istd_char = Some(u16::from_le_bytes([operand[0], operand[1]]));
+            props.reset_vanish_to_style();
         }
+    }
+
+    /// No operand of note (spra 1): reset the run's character properties to
+    /// its paragraph style's, character style included ([MS-DOC] §2.6.1).
+    /// Only the hidden-text flag and the character style are reset here.
+    "sprmCPlain" @ "2.6.1" => [0x2A33] (props, _operand) {
+        props.istd_char = None;
+        props.reset_vanish_to_style();
+    }
+
+    /// CMajorityOperand (spra 6): properties equal to those its list names
+    /// are reset to the paragraph style's ([MS-DOC] §2.6.1). For hidden text
+    /// that is the style's value, whichever value the run had.
+    "sprmCMajority" @ "2.6.1" => [0xCA47] (props, _operand) {
+        props.reset_vanish_to_style();
     }
 
     /// Signed 2-byte integer (spra 2): an index into the font table
@@ -1169,11 +1208,12 @@ chp_sprm_dispatch! {
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
         if let Some(&b) = operand.first() {
             // `0x80`/`0x81` are relative to the style's value ([MS-DOC]
-            // §2.9.339), not to an earlier operand. With no style known here
-            // that value is "shown"; the operand is kept so that
+            // §2.9.327), not to an earlier operand, and no style is known
+            // here: a relative operand leaves the run shown, as hiding takes
+            // certainty. The operand is kept so that
             // `chpx::resolve_chp_cp_runs` can resolve it against the real
             // paragraph and character styles.
-            props.vanish = toggle(b, false);
+            props.vanish = !is_relative_toggle(b) && toggle(b, false);
             props.vanish_operand = Some(b);
         }
     }
@@ -2060,6 +2100,8 @@ mod tests {
         (0x4845, "sprmCHpsPos"),
         (0x2A0C, "sprmCHighlight"),
         (0x2A42, "sprmCIco"),
+        (0x2A33, "sprmCPlain"),
+        (0xCA47, "sprmCMajority"),
         // Confusable neighbours, not decoded: sprmCFOutline, sprmCFShadow,
         // sprmCKcd, sprmCFSpec.
         (0x0838, "sprmCFOutline"),
@@ -2094,7 +2136,14 @@ mod tests {
     #[test]
     fn test_every_registered_chp_opcode_changes_the_decoded_props() {
         for &(opcode, name, _) in CHP_SPRM_REGISTRY {
-            let mut grpprl = opcode.to_le_bytes().to_vec();
+            // The resets show only against something to reset: a hidden run.
+            let prefix: &[u8] = if matches!(opcode, 0x2A33 | 0xCA47) {
+                &[0x3C, 0x08, 0x01]
+            } else {
+                &[]
+            };
+            let mut grpprl = prefix.to_vec();
+            grpprl.extend_from_slice(&opcode.to_le_bytes());
             if opcode == 0x4A43 {
                 grpprl.extend_from_slice(&[48u8, 0]); // 24pt, in range
             } else {
@@ -2103,7 +2152,7 @@ mod tests {
             let props = extract_chp_props(&grpprl);
             assert_ne!(
                 format!("{props:?}"),
-                format!("{:?}", ChpProps::default()),
+                format!("{:?}", extract_chp_props(prefix)),
                 "0x{opcode:04X} ({name}) is registered but decoding it changes nothing"
             );
         }
@@ -2195,7 +2244,7 @@ mod tests {
         assert_eq!(props.font_size_half_pt, None);
     }
 
-    /// A ToggleOperand ([MS-DOC] §2.9.339) is `0x00` off, `0x01` on, `0x80`
+    /// A ToggleOperand ([MS-DOC] §2.9.327) is `0x00` off, `0x01` on, `0x80`
     /// "the style's value" and `0x81` "the opposite of the style's value".
     /// Decoding every non-zero operand as *on* read `0x80` as on: visible
     /// text Word shows (its style is not hidden) was treated as hidden and
@@ -2229,7 +2278,7 @@ mod tests {
     }
 
     /// `sprmCFVanish`'s `0x80`/`0x81` are relative to the *style's* value
-    /// ([MS-DOC] §2.9.339), not to an earlier operand in the same list. Real
+    /// ([MS-DOC] §2.9.327), not to an earlier operand in the same list. Real
     /// documents carry `0x81` on visible text inside a paragraph whose style
     /// hides, so the operand is kept for the style-aware resolution in
     /// `chpx`; decoded alone, the style is taken as one that shows.
@@ -2240,11 +2289,34 @@ mod tests {
             (p.vanish, p.vanish_operand)
         };
         assert_eq!(with(&[0x3C, 0x08, 0x01]), (true, Some(0x01)));
-        assert_eq!(with(&[0x3C, 0x08, 0x81]), (true, Some(0x81)));
+        assert_eq!(with(&[0x3C, 0x08, 0x81]), (false, Some(0x81)), "relative: unknown, shown");
         assert_eq!(with(&[0x3C, 0x08, 0x80]), (false, Some(0x80)));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]), (false, Some(0x80)));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]), (false, Some(0x00)));
         assert_eq!(with(&[]), (false, None));
+        // sprmCIstd, sprmCPlain and sprmCMajority reset it to the style's.
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x30, 0x4A, 0x01, 0x00]), (false, None));
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x33, 0x2A, 0x00]), (false, None));
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x47, 0xCA, 0x00]), (false, None));
+        assert_eq!(with(&[0x30, 0x4A, 0x01, 0x00, 0x3C, 0x08, 0x01]), (true, Some(0x01)));
+    }
+
+    /// [MS-DOC] §2.9.327 ToggleOperand, read as Apache POI's `getCHPFlag`
+    /// reads it: an undefined operand is relative when its high bit is set
+    /// and *off* otherwise, never *on*.
+    #[test]
+    fn test_toggle_reads_undefined_operands_as_poi_does() {
+        for current in [false, true] {
+            assert!(!toggle(0x00, current));
+            assert!(toggle(0x01, current));
+            assert_eq!(toggle(0x80, current), current);
+            assert_eq!(toggle(0x81, current), !current);
+            assert_eq!(toggle(0x82, current), current);
+            assert_eq!(toggle(0x83, current), !current);
+            assert!(!toggle(0x02, current));
+            assert!(!toggle(0x05, current));
+            assert!(!toggle(0x7F, current));
+        }
     }
 
     /// Hidden text, strikethrough, super/subscript, highlight and the

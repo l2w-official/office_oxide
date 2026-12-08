@@ -597,7 +597,7 @@ impl<'a> Style<'a> {
         self
     }
     /// The same style, stating hidden text (`sprmCFVanish`) with the
-    /// ToggleOperand `operand` ([MS-DOC] §2.9.339) in its own `UpxChpx`.
+    /// ToggleOperand `operand` ([MS-DOC] §2.9.327) in its own `UpxChpx`.
     pub fn hidden(mut self, operand: u8) -> Self {
         self.vanish = Some(operand);
         self

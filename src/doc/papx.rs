@@ -562,7 +562,7 @@ pub fn build_paragraphs_symbols(
     // PAPX runs in CP space: every FKP run intersected with every piece.
     // A paragraph is then the text up to and including the next paragraph
     // mark, and its properties are the run holding that mark ([MS-DOC]
-    // §2.4.6.1 — the PAPX applies to the paragraph whose mark it covers).
+    // §2.4.6.6 — the PAPX applies to the paragraph whose mark it covers).
     // Taking each FKP run as one paragraph instead, with its two FC end
     // points mapped to CPs, was right only for a never-fast-saved file.
     let fc_index = PieceFcIndex::new(pieces);
@@ -584,7 +584,7 @@ pub fn build_paragraphs_symbols(
     // doing either of them per paragraph instead of once here turned a
     // real corpus sweep into a multi-minute hang.
     //
-    // A paragraph style can hide text ([MS-DOC] §2.4.6.1), so the runs see
+    // A paragraph style can hide text ([MS-DOC] §2.4.6.6), so the runs see
     // each paragraph's style when any style states hidden text.
     let para_styles = if styles.iter().any(|s| s.own_vanish.is_some()) {
         paragraph_style_ranges(fkp, pieces)
@@ -592,7 +592,7 @@ pub fn build_paragraphs_symbols(
         Vec::new()
     };
     let sorted_chp_runs =
-        resolve_chp_cp_runs(chp_runs, pieces, CharStyles::new(styles, &para_styles));
+        resolve_chp_cp_runs(chp_runs, pieces, CharStyles::new(styles, Some(&para_styles)));
 
     let mut out = Vec::with_capacity(pap.len());
     let mut buf: Vec<char> = Vec::new();
