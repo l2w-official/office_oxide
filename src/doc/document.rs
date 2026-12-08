@@ -19,7 +19,7 @@ use super::papx::{
 };
 use super::piece_table::{
     ParsedPieces, Piece, covers_declared_length, extract_text_range_excluding_symbols,
-    extract_text_range_symbols, parse_clx_diagnosed, sanitize_text,
+    extract_text_range_masking_symbols, parse_clx_diagnosed, sanitize_text,
 };
 use super::styles::parse_style_sheet;
 use crate::cfb::blip::BlipDiagnostics;
@@ -417,11 +417,23 @@ impl DocDocument {
         // main flat text up front, at extraction time — the same "accepted
         // view" policy the DOCX reader applies to `w:del` and `w:vanish`.
         // `build_paragraphs` applies the same exclusion to the structured
-        // paragraphs.
+        // paragraphs. The CHPX and PAPX FKPs cover every story of the one
+        // character space ([MS-DOC] §2.4.1), so the ranges are resolved over
+        // all of it, and the subdocuments below leave out the same text.
+        let stories_end = [
+            fib.footnote_len,
+            fib.header_len,
+            fib.comment_len,
+            fib.endnote_len,
+            fib.textbox_len,
+            fib.header_textbox_len,
+        ]
+        .into_iter()
+        .fold(fib.text_len, u32::saturating_add);
         let deleted_ranges = resolve_excluded_cp_ranges_from_runs(
             &chpx_runs,
             &pieces,
-            fib.text_len,
+            stories_end,
             CharStyles::new(&styles, &para_styles),
         );
         let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
@@ -466,7 +478,18 @@ impl DocDocument {
                 continue;
             }
             let end = cp.saturating_add(len);
-            let raw = extract_text_range_symbols(&word_doc, &pieces, cp, end, fib.lid, &symbols);
+            // Excluded text is masked rather than removed, so every story
+            // boundary below, a CP offset into `raw`, still lands where it
+            // should; the masks drop out when each story is sanitised.
+            let raw = extract_text_range_masking_symbols(
+                &word_doc,
+                &pieces,
+                cp,
+                end,
+                fib.lid,
+                &deleted_ranges,
+                &symbols,
+            );
             // The header document opens with six fixed stories — the
             // footnote/endnote separators and "continued" notices Word
             // shows only when a note spans pages ([MS-DOC] "Headers").

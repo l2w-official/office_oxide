@@ -430,6 +430,62 @@ pub fn extract_text_range_excluding_symbols(
     text
 }
 
+/// What [`extract_text_range_masking_symbols`] puts in place of each excluded
+/// character: the picture placeholder (0x01, [MS-DOC] §2.4.1), which
+/// [`sanitize_text`] drops wherever it stands without changing any field
+/// state, so a masked character reads exactly as a removed one.
+pub(crate) const EXCLUDED_CP_MASK: char = '\x01';
+
+/// As [`extract_text_range_excluding_symbols`], but each excluded CP becomes
+/// one [`EXCLUDED_CP_MASK`] instead of disappearing.
+///
+/// A subdocument is cut into its stories (`PlcfHdd`, `PlcfandTxt`,
+/// `PlcftxbxTxt`) at CP offsets into its raw text. Removing excluded text
+/// before the cut would move every later boundary; masking it keeps
+/// character `i` of the raw text at CP `range_start + i`, and the mask drops
+/// out when each story is sanitised.
+pub(crate) fn extract_text_range_masking_symbols(
+    word_doc: &[u8],
+    pieces: &[Piece],
+    range_start: u32,
+    range_end: u32,
+    lid: u16,
+    excluded: &[(u32, u32)],
+    symbols: &SymbolRuns,
+) -> String {
+    let extract = |a, b| extract_text_range_symbols(word_doc, pieces, a, b, lid, symbols);
+    let mut text = String::new();
+    let mut cursor = range_start;
+    // A mask is only ever written for a CP some piece holds: the piece table
+    // is bounded by the text budget, a range named past it is not.
+    let held_end = pieces.last().map_or(0, |p| p.cp_end);
+    // `excluded` is sorted and disjoint: start at the first range that ends
+    // past the start of this story.
+    let first = excluded.partition_point(|&(_, end)| end <= range_start);
+    for &(ex_start, ex_end) in &excluded[first..] {
+        let ex_start = ex_start.max(range_start);
+        let ex_end = ex_end.min(range_end).min(held_end);
+        if ex_start >= range_end {
+            break;
+        }
+        if ex_end <= ex_start {
+            continue;
+        }
+        if cursor < ex_start {
+            text.push_str(&extract(cursor, ex_start));
+        }
+        let from = cursor.max(ex_start);
+        if ex_end > from {
+            text.extend(std::iter::repeat_n(EXCLUDED_CP_MASK, (ex_end - from) as usize));
+        }
+        cursor = cursor.max(ex_end);
+    }
+    if cursor < range_end {
+        text.push_str(&extract(cursor, range_end));
+    }
+    text
+}
+
 /// As [`extract_text_range_excluding_symbols`], with no run in a symbol font.
 #[cfg(test)]
 pub fn extract_text_range_excluding(
