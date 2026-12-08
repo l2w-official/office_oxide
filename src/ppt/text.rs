@@ -549,18 +549,28 @@ fn extract_slides_via_persist(
             downrev_budget,
             &claims,
         );
-        // The slide's own text is read; what is copied onto it below (the
-        // header/footer, the master's text) never costs the slide that text.
-        let own_text_fits = !text_budget.exhausted();
+        // The slide's own text is read and charged first. The slides read so
+        // far stay; the one whose own text does not fit, and the rest, are
+        // left out.
+        if text_budget.exhausted() {
+            slides_cut_by_budget = true;
+            break;
+        }
+        // What is copied onto it below (the header/footer, the master's
+        // text) never costs it that text, nor a later slide its own: a copy
+        // that does not fit what is left is left off this slide alone,
+        // without spending the rest of the budget.
         let hf_texts = links
             .headers_footers
             .as_deref()
             .unwrap_or(&deck_headers_footers);
         for text in hf_texts {
             // Every slide gets a copy of the deck's header/footer text.
-            if !text_budget.charge(text.len()) {
-                break;
+            if !text_budget.fits(text.len()) {
+                slides_cut_by_budget = true;
+                continue;
             }
+            text_budget.charge(text.len());
             slide.text_runs.push(TextRun {
                 text_type: TextType::Other,
                 text: text.clone(),
@@ -575,9 +585,21 @@ fn extract_slides_via_persist(
             let runs = match master_runs.get(&master_id) {
                 // A copy for another slide is charged like any copy, with its
                 // formatting; one that does not fit is left off this slide.
-                Some(runs) if text_budget.charge(copy_cost(runs)) => runs.clone(),
-                Some(_) => Vec::new(),
+                Some(runs) if text_budget.fits(copy_cost(runs)) => {
+                    text_budget.charge(copy_cost(runs));
+                    runs.clone()
+                },
+                Some(_) => {
+                    slides_cut_by_budget = true;
+                    Vec::new()
+                },
                 None => {
+                    // Read against a copy of the budget, so a master whose
+                    // text does not fit costs nothing: as a copy that does not
+                    // fit, it is left off this slide, and off every later one
+                    // (what is left of the budget only shrinks), without
+                    // being read again.
+                    let mut trial_budget = *text_budget;
                     let runs = master_static_text(
                         stream,
                         dir,
@@ -585,32 +607,28 @@ fn extract_slides_via_persist(
                         master_id,
                         &hyperlinks,
                         &ole_objects,
-                        text_budget,
+                        &mut trial_budget,
                     );
-                    master_runs.insert(master_id, runs.clone());
-                    for run in &runs {
-                        if !master_text
-                            .iter()
-                            .any(|r: &TextRun| r.text.trim() == run.text.trim())
-                        {
-                            master_text.push(run.clone());
+                    if trial_budget.exhausted() {
+                        slides_cut_by_budget = true;
+                        master_runs.insert(master_id, Vec::new());
+                        Vec::new()
+                    } else {
+                        *text_budget = trial_budget;
+                        master_runs.insert(master_id, runs.clone());
+                        for run in &runs {
+                            if !master_text
+                                .iter()
+                                .any(|r: &TextRun| r.text.trim() == run.text.trim())
+                            {
+                                master_text.push(run.clone());
+                            }
                         }
+                        runs
                     }
-                    runs
                 },
             };
             slide.text_runs.extend(runs);
-        }
-        // The slides read so far stay; the one whose own text does not fit,
-        // and the rest, are left out. A slide whose own text fits stays
-        // without the copies that did not.
-        if text_budget.exhausted() {
-            slides_cut_by_budget = true;
-            if own_text_fits {
-                slides.push(slide);
-                slide_links.push((entry.slide_id, links.notes_id_ref));
-            }
-            break;
         }
         slides.push(slide);
         slide_links.push((entry.slide_id, links.notes_id_ref));
@@ -659,11 +677,13 @@ fn extract_slides_via_persist(
                 .and_then(|id| by_notes_id.get(&id))
                 .or_else(|| by_slide_id.get(&slide_id));
             if let Some(runs) = notes {
-                // Many slides can name one notes page; each gets a copy.
-                if !text_budget.charge(copy_cost(runs)) {
+                // Many slides can name one notes page; each gets a copy. One
+                // that does not fit is left off its slide alone.
+                if !text_budget.fits(copy_cost(runs)) {
                     slides_cut_by_budget = true;
-                    break;
+                    continue;
                 }
+                text_budget.charge(copy_cost(runs));
                 slide.text_runs.extend(runs.iter().cloned());
             }
         }
@@ -4474,7 +4494,8 @@ mod tests {
     }
 
     /// A deck-level footer is copied onto every slide, so it is charged for
-    /// each copy: many slides under a small budget stop short of all of them.
+    /// each copy: under a small budget only the first slides get it, and the
+    /// copies that do not fit never cost a later slide its own text.
     #[test]
     fn test_header_footer_copies_are_charged_to_the_text_budget() {
         let footer = header_footer_container_bytes("d", &"F".repeat(500));
@@ -4494,7 +4515,13 @@ mod tests {
             .map(|r| r.text.len())
             .sum();
         assert!(total <= 2_000, "{total} characters under a 2,000 budget");
-        assert!(cut.slides.len() < 40);
+        assert_eq!(cut.slides.len(), 40);
+        let with_footer = cut
+            .slides
+            .iter()
+            .filter(|s| s.text_runs.iter().any(|r| r.text.starts_with("FFF")))
+            .count();
+        assert!((1..40).contains(&with_footer), "{with_footer} slides got the footer");
         assert!(!cut.notices.is_empty());
     }
 

@@ -74,3 +74,49 @@ fn test_ppt_master_copy_past_the_budget_keeps_the_slides_own_text() {
         ir.metadata.warnings
     );
 }
+
+/// A master copy that does not fit is left off its slide without spending
+/// what is left of the budget: a later slide's own text that fits is kept.
+/// Refusing one copy used to exhaust the budget and end the walk, dropping
+/// every later slide.
+#[test]
+fn test_ppt_master_copy_past_the_budget_keeps_later_slides() {
+    let mut limits = LimitScope::new();
+    // Three slides' own text and the master's text once fit; no second
+    // copy of the master's text does.
+    limits.set(
+        max_text_chars,
+        set_max_text_chars,
+        3 * "Slide 1!!".len() + MASTER_STATIC.len() + 10,
+    );
+    let deck = PptBuilder {
+        slides: vec![
+            on_master("Slide 1!!"),
+            on_master("Slide 2!!"),
+            on_master("Slide 3!!"),
+        ],
+        masters: vec![text_shape(4, MASTER_STATIC, &[])], // Tx_TYPE_OTHER
+        ..Default::default()
+    };
+    let doc = Document::from_reader(Cursor::new(deck.build()), DocumentFormat::Ppt).unwrap();
+    let ir = doc.to_ir();
+    assert_eq!(ir.sections.len(), 3, "{:#?}", ir.sections);
+    assert_eq!(texts(&ir.sections[0].elements), ["Slide 1!!", MASTER_STATIC]);
+    assert_eq!(texts(&ir.sections[1].elements), ["Slide 2!!"]);
+    assert_eq!(texts(&ir.sections[2].elements), ["Slide 3!!"]);
+    for (name, text) in [
+        ("plain_text", doc.plain_text()),
+        ("markdown", doc.to_markdown()),
+    ] {
+        assert!(text.contains("Slide 3!!"), "{name}: {text:?}");
+        assert_eq!(text.matches(MASTER_STATIC).count(), 1, "{name}: {text:?}");
+    }
+    assert!(
+        ir.metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("set_max_text_chars")),
+        "{:?}",
+        ir.metadata.warnings
+    );
+}
