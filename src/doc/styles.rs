@@ -42,6 +42,10 @@ pub struct StyleDef {
     /// characters outside U+0020..U+007F (`sprmCRgFtc2`, [MS-DOC] §2.6.1), from
     /// its `UpxChpx`. `None` when it states none (it may inherit one).
     pub own_ftc_other: Option<u16>,
+    /// The `sprmCFVanish` (0x083C, [MS-DOC] §2.6.1) ToggleOperand this
+    /// style's own `UpxChpx` states, `None` when it states none (it may
+    /// inherit hidden text from `base`). See [`style_vanish`].
+    pub own_vanish: Option<u8>,
     /// The name exposed on `Paragraph::style`, worked out once when the style
     /// sheet is parsed (see [`assign_display_names`]) so that a lookup per
     /// paragraph does not re-examine a name that can be tens of kilobytes.
@@ -317,6 +321,7 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             String::new()
         };
         let (base, own_outline) = style_inheritance(std, cb_std_base);
+        let own_chp = style_own_chp(std, cb_std_base);
         // `StdfBase.stk` is the low 4 bits of the second u16 (§2.9.253).
         let stk = if std.len() >= 4 {
             u16::from_le_bytes([std[2], std[3]]) & 0x000F
@@ -329,7 +334,8 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             base,
             own_outline,
             stk,
-            own_ftc_other: style_own_ftc_other(std, cb_std_base),
+            own_ftc_other: own_chp.as_ref().and_then(|c| c.ftc_other),
+            own_vanish: own_chp.as_ref().and_then(|c| c.vanish_operand),
             display_name: None,
         });
         pos += cb_std;
@@ -426,14 +432,14 @@ fn style_inheritance(std: &[u8], cb_std_base: usize) -> (Option<u16>, Option<u8>
 /// `STK_CHARACTER`: `StdfBase.stk` of a character style ([MS-DOC] §2.9.253).
 const STK_CHARACTER: u16 = 2;
 
-/// The font a style's own `UpxChpx` gives characters outside U+0020..U+007F.
+/// The character properties a style's own `UpxChpx` states.
 ///
 /// After the name come `cupx` `LPUpx` entries (`cbUpx(u16)`, then `cbUpx`
 /// bytes, each starting on an even offset within the `STD`, [MS-DOC] §2.9.258).
 /// A paragraph style holds a `UpxPapx` then a `UpxChpx`; a character style
 /// holds a `UpxChpx` only. The `UpxChpx` is a bare character `grpprl`
 /// ([MS-DOC] §2.9.328). Any bound that does not hold yields `None`.
-fn style_own_ftc_other(std: &[u8], cb_std_base: usize) -> Option<u16> {
+fn style_own_chp(std: &[u8], cb_std_base: usize) -> Option<super::sprm::ChpProps> {
     if std.len() < 6 {
         return None;
     }
@@ -459,7 +465,7 @@ fn style_own_ftc_other(std: &[u8], cb_std_base: usize) -> Option<u16> {
             usize::from(u16::from_le_bytes(std.get(at..at.checked_add(2)?)?.try_into().ok()?));
         let data = std.get(at + 2..(at + 2).checked_add(cb_upx)?)?;
         if index == chpx_index {
-            return extract_chp_props(data).ftc_other;
+            return Some(extract_chp_props(data));
         }
         at += 2 + cb_upx;
     }
@@ -479,6 +485,36 @@ pub fn style_ftc_other(styles: &[StyleDef], istd: u16) -> Option<u16> {
         current = style.base?;
     }
     None
+}
+
+/// Whether `istd`'s character properties hide text, given `inherited`, the
+/// value in force beneath the style: `false` for a paragraph style, the
+/// paragraph style's value for a character style ([MS-DOC] §2.4.6.1 applies
+/// the paragraph style, then the character style, then the run's own CHPX).
+///
+/// Each style's own `sprmCFVanish` ToggleOperand ([MS-DOC] §2.9.339) is
+/// applied from the root of its `istdBase` chain down, `0x80`/`0x81` relative
+/// to the value its base gives. A chain longer than [`MAX_STYLE_CHAIN`] (a
+/// cycle) states nothing and leaves `inherited`; [`parse_stsh`] reports such
+/// chains.
+pub fn style_vanish(styles: &[StyleDef], istd: u16, inherited: bool) -> bool {
+    let mut chain = Vec::new();
+    let mut current = Some(istd);
+    while let Some(i) = current {
+        let Some(style) = styles.get(usize::from(i)) else {
+            break;
+        };
+        if chain.len() == MAX_STYLE_CHAIN {
+            return inherited;
+        }
+        chain.push(style.own_vanish);
+        current = style.base;
+    }
+    chain
+        .into_iter()
+        .rev()
+        .flatten()
+        .fold(inherited, |value, operand| super::sprm::toggle(operand, value))
 }
 
 /// Parse an `Xstz` (§2.9.354) — a style name: an `Xst` (a `cch: u16` followed
@@ -1412,6 +1448,7 @@ mod tests {
 
     #[test]
     fn test_a_character_style_font_is_read_and_a_cut_style_never_panics() {
+        let style_own_ftc_other = |std: &[u8], cb: usize| style_own_chp(std, cb)?.ftc_other;
         let std = char_style_std();
         assert_eq!(style_own_ftc_other(&std, 10), Some(5));
         for cut in 0..std.len() {
@@ -1424,5 +1461,33 @@ mod tests {
         let mut wide = std;
         wide[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
         assert_eq!(style_own_ftc_other(&wide, 10), None);
+    }
+
+    /// [MS-DOC] §2.9.339: a style's `0x80`/`0x81` hidden-text operand is
+    /// relative to the value its base gives; a style stating nothing inherits;
+    /// a cyclic chain states nothing and leaves the value beneath it.
+    #[test]
+    fn test_style_vanish_follows_the_base_chain_and_ends_on_a_cycle() {
+        let style = |base: Option<u16>, own_vanish: Option<u8>| StyleDef {
+            base,
+            own_vanish,
+            ..StyleDef::default()
+        };
+        let styles = [
+            style(None, None),          // 0 Normal
+            style(Some(0), Some(0x01)), // 1 hidden
+            style(Some(1), None),       // 2 inherits hidden
+            style(Some(2), Some(0x81)), // 3 the opposite of its base: shown
+            style(Some(3), Some(0x81)), // 4 the opposite again: hidden
+            style(Some(5), Some(0x01)), // 5 based on itself
+        ];
+        let hidden = |istd: u16, inherited: bool| style_vanish(&styles, istd, inherited);
+        assert!(!hidden(0, false));
+        assert!(hidden(0, true), "a style stating nothing keeps the value beneath it");
+        assert!(hidden(1, false) && hidden(2, false));
+        assert!(!hidden(3, false));
+        assert!(hidden(4, false));
+        assert!(!hidden(5, false) && hidden(5, true), "a cycle states nothing");
+        assert!(!hidden(99, false), "an istd past the sheet states nothing");
     }
 }

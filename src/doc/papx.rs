@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::chpx::{FkpRun, resolve_chp_cp_runs, resolve_chp_segments};
+use super::chpx::{CharStyles, FkpRun, resolve_chp_cp_runs, resolve_chp_segments};
 use super::fonts::SymbolRuns;
 use super::piece_table::{
     HyperlinkSpan, Piece, decode_cp_range_symbols, sanitize_text_with_hyperlinks_and_chp,
@@ -583,7 +583,16 @@ pub fn build_paragraphs_symbols(
     // below, and both the piece walk and `extract_chp_props` are real work;
     // doing either of them per paragraph instead of once here turned a
     // real corpus sweep into a multi-minute hang.
-    let sorted_chp_runs = resolve_chp_cp_runs(chp_runs, pieces);
+    //
+    // A paragraph style can hide text ([MS-DOC] §2.4.6.1), so the runs see
+    // each paragraph's style when any style states hidden text.
+    let para_styles = if styles.iter().any(|s| s.own_vanish.is_some()) {
+        paragraph_style_ranges(fkp, pieces)
+    } else {
+        Vec::new()
+    };
+    let sorted_chp_runs =
+        resolve_chp_cp_runs(chp_runs, pieces, CharStyles::new(styles, &para_styles));
 
     let mut out = Vec::with_capacity(pap.len());
     let mut buf: Vec<char> = Vec::new();

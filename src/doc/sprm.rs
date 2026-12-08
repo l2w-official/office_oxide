@@ -884,7 +884,7 @@ pub fn extract_pap_props(grpprl: &[u8]) -> PapProps {
 /// `0x00` off, `0x01` on, `0x80` the value in force (the style's), `0x81`
 /// its negation — POI's `getFlag`. Reading every non-zero operand as *on*
 /// turned `0x80` ("same as the style") runs bold, italic or hidden.
-fn toggle(operand: u8, current: bool) -> bool {
+pub(crate) fn toggle(operand: u8, current: bool) -> bool {
     match operand {
         0x00 => false,
         0x80 => current,
@@ -938,8 +938,14 @@ pub struct ChpProps {
     pub strike: bool,
     /// `sprmCFVanish` (0x083C): hidden text. Word does not display it, so
     /// it is excluded from extracted text the way the DOCX reader excludes
-    /// `w:vanish` runs.
+    /// `w:vanish` runs. Decoded from a grpprl alone this assumes a style that
+    /// does not hide; `chpx::resolve_chp_cp_runs` replaces it with the value
+    /// resolved through the paragraph and character styles.
     pub vanish: bool,
+    /// The last `sprmCFVanish` (0x083C, [MS-DOC] §2.6.1) ToggleOperand the
+    /// grpprl carried, `None` when it carried none. `0x80`/`0x81` are relative
+    /// to the style's value (§2.9.339), which only the style sheet knows.
+    pub vanish_operand: Option<u8>,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
     /// `sprmCFSmallCaps` (0x083A): displayed in small capitals.
@@ -971,12 +977,14 @@ impl ChpProps {
 
     /// These properties as the text spans of a paragraph see them: without
     /// the two that decide how a symbol-font character reads (`ftc_other`,
-    /// `istd_char`) and show nowhere in a span, so that runs which differ in
+    /// `istd_char`) and the raw hidden-text operand (already resolved into
+    /// `vanish`), which show nowhere in a span, so that runs which differ in
     /// those alone stay one span.
     pub fn for_spans(&self) -> Self {
         Self {
             ftc_other: None,
             istd_char: None,
+            vanish_operand: None,
             ..self.clone()
         }
     }
@@ -1160,14 +1168,13 @@ chp_sprm_dispatch! {
     /// ToggleOperand (1 byte, spra 0): hidden text.
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
         if let Some(&b) = operand.first() {
-            // Hiding deletes content, so it takes certainty: `0x80`/`0x81`
-            // are relative to the style's value, which is not resolved
-            // here, and leave the value in force (see the test).
-            props.vanish = match b {
-                0x00 => false,
-                0x80 | 0x81 => props.vanish,
-                _ => true,
-            };
+            // `0x80`/`0x81` are relative to the style's value ([MS-DOC]
+            // §2.9.339), not to an earlier operand. With no style known here
+            // that value is "shown"; the operand is kept so that
+            // `chpx::resolve_chp_cp_runs` can resolve it against the real
+            // paragraph and character styles.
+            props.vanish = toggle(b, false);
+            props.vanish_operand = Some(b);
         }
     }
 
@@ -2221,18 +2228,23 @@ mod tests {
         }
     }
 
-    /// `sprmCFVanish` hides text, so a wrong *on* deletes content. Without
-    /// the style sheet the value a `0x80`/`0x81` operand is relative to is
-    /// unknown, and real documents carry `0x81` on ordinary visible form
-    /// text (which earlier releases showed and Word displays). Only an explicit
-    /// `0x01` hides; `0x80`/`0x81` leave the value in force unchanged.
+    /// `sprmCFVanish`'s `0x80`/`0x81` are relative to the *style's* value
+    /// ([MS-DOC] §2.9.339), not to an earlier operand in the same list. Real
+    /// documents carry `0x81` on visible text inside a paragraph whose style
+    /// hides, so the operand is kept for the style-aware resolution in
+    /// `chpx`; decoded alone, the style is taken as one that shows.
     #[test]
-    fn test_vanish_hides_only_on_an_explicit_operand() {
-        assert!(extract_chp_props(&[0x3C, 0x08, 0x01]).vanish);
-        assert!(!extract_chp_props(&[0x3C, 0x08, 0x81]).vanish);
-        assert!(!extract_chp_props(&[0x3C, 0x08, 0x80]).vanish);
-        assert!(extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]).vanish);
-        assert!(!extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]).vanish);
+    fn test_vanish_operand_is_relative_to_the_style_and_kept() {
+        let with = |grpprl: &[u8]| {
+            let p = extract_chp_props(grpprl);
+            (p.vanish, p.vanish_operand)
+        };
+        assert_eq!(with(&[0x3C, 0x08, 0x01]), (true, Some(0x01)));
+        assert_eq!(with(&[0x3C, 0x08, 0x81]), (true, Some(0x81)));
+        assert_eq!(with(&[0x3C, 0x08, 0x80]), (false, Some(0x80)));
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]), (false, Some(0x80)));
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]), (false, Some(0x00)));
+        assert_eq!(with(&[]), (false, None));
     }
 
     /// Hidden text, strikethrough, super/subscript, highlight and the

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cfb::{CfbReader, SummaryProperties};
 
 use super::chpx::{
-    FkpRun, parse_chpx_runs, resolve_chp_cp_runs, resolve_excluded_cp_ranges_from_runs,
+    CharStyles, FkpRun, parse_chpx_runs, resolve_chp_cp_runs, resolve_excluded_cp_ranges_from_runs,
 };
 use super::error::{DocError, Result};
 use super::fib::Fib;
@@ -358,13 +358,72 @@ impl DocDocument {
             );
         }
 
+        // The style sheet and the PAPX FKP are read before any text: a
+        // paragraph or character style can hide text ([MS-DOC] §2.4.6.1), so
+        // the flat text below needs them as much as the paragraphs do.
+        let mut style_warnings = crate::core::notice::Notices::new();
+        // The Data stream (if present) holds the pictures, decoded lazily, and
+        // the property lists of paragraphs whose PAPX is too large to fit.
+        let data_stream = cfb.open_stream("Data").unwrap_or_default();
+        let fkp = if fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
+            let mut fkp = parse_papx_paragraphs(
+                &word_doc,
+                &table_stream,
+                fib.fc_plcf_bte_papx,
+                fib.lcb_plcf_bte_papx,
+            );
+            let unresolved = resolve_huge_papx(&mut fkp, &data_stream);
+            if unresolved > 0 {
+                style_warnings.push(crate::options::DamageKind::Recovered, format!(
+                    "{unresolved} sprmPHugePapx reference(s) point outside the Data stream, at \
+                     an invalid PrcData, or exceed the expansion budget; those paragraphs lose their properties (table structure \
+                     may be affected)"
+                ));
+            }
+            if runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
+                work_warnings.push(
+                    crate::options::DamageKind::Recovered,
+                    "the pieces of this file are laid out so that reading its paragraphs would \
+                     take too long; its tables and paragraph structure were not read",
+                );
+                None
+            } else {
+                Some(fkp)
+            }
+        } else {
+            None
+        };
+        // Parse the style sheet so paragraph styles (incl. built-in Heading
+        // 1-9 and user-defined "Heading N") can be resolved to a real heading
+        // level, and styles that hide text to hidden text. A malformed/absent
+        // sheet yields no styles, headings fall back to the line heuristic,
+        // and the reason is reported as a warning rather than dropped.
+        // Its warnings are about headings, so they are reported for a file
+        // with paragraphs to give headings to.
+        let sheet = parse_style_sheet(&table_stream, &fib);
+        if fkp.is_some() {
+            style_warnings.push_all(crate::options::DamageKind::Recovered, sheet.warnings);
+        }
+        let styles = sheet.styles;
+        let para_styles = match &fkp {
+            Some(fkp) if styles.iter().any(|s| s.own_vanish.is_some()) => {
+                paragraph_style_ranges(fkp, &pieces)
+            },
+            _ => Vec::new(),
+        };
+
         // Deleted revision-mark text (`sprmCFRMarkDel`) and hidden text
-        // (`sprmCFVanish`) are excluded from the main flat text up front,
-        // at extraction time — the same "accepted view" policy the DOCX
-        // reader applies to `w:del` and `w:vanish`. `build_paragraphs`
-        // applies the same exclusion to the structured paragraphs.
-        let deleted_ranges =
-            resolve_excluded_cp_ranges_from_runs(&chpx_runs, &pieces, fib.text_len);
+        // (`sprmCFVanish`, directly or through a style) are excluded from the
+        // main flat text up front, at extraction time — the same "accepted
+        // view" policy the DOCX reader applies to `w:del` and `w:vanish`.
+        // `build_paragraphs` applies the same exclusion to the structured
+        // paragraphs.
+        let deleted_ranges = resolve_excluded_cp_ranges_from_runs(
+            &chpx_runs,
+            &pieces,
+            fib.text_len,
+            CharStyles::new(&styles, &para_styles),
+        );
         let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
         let raw_text = extract_text_range_excluding_symbols(
             &word_doc,
@@ -491,59 +550,19 @@ impl DocDocument {
         // Build structured paragraphs (with table / list PAP flags) from the
         // PAPX FKP, when the FIB advertises one. Without it we cannot detect
         // tables or lists, so `doc_to_ir` falls back to the line heuristic.
-        let mut style_warnings = crate::core::notice::Notices::new();
-        // The Data stream (if present) holds the pictures, decoded lazily, and
-        // the property lists of paragraphs whose PAPX is too large to fit.
-        let data_stream = cfb.open_stream("Data").unwrap_or_default();
-        let paragraphs = if fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
-            let mut fkp = parse_papx_paragraphs(
+        let paragraphs = match &fkp {
+            Some(fkp) => build_paragraphs_symbols(
                 &word_doc,
-                &table_stream,
-                fib.fc_plcf_bte_papx,
-                fib.lcb_plcf_bte_papx,
-            );
-            let unresolved = resolve_huge_papx(&mut fkp, &data_stream);
-            let too_large =
-                runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end)));
-            if too_large {
-                work_warnings.push(
-                    crate::options::DamageKind::Recovered,
-                    "the pieces of this file are laid out so that reading its paragraphs would \
-                     take too long; its tables and paragraph structure were not read",
-                );
-            }
-            if unresolved > 0 {
-                style_warnings.push(crate::options::DamageKind::Recovered, format!(
-                    "{unresolved} sprmPHugePapx reference(s) point outside the Data stream, at \
-                     an invalid PrcData, or exceed the expansion budget; those paragraphs lose their properties (table structure \
-                     may be affected)"
-                ));
-            }
-            if too_large {
-                Vec::new()
-            } else {
-                // Parse the style sheet so paragraph styles (incl. built-in
-                // Heading 1-9 and user-defined "Heading N") can be resolved to a
-                // real heading level. A malformed/absent sheet yields no styles,
-                // headings fall back to the line heuristic, and the reason is
-                // reported as a warning rather than dropped.
-                let sheet = parse_style_sheet(&table_stream, &fib);
-                style_warnings.push_all(crate::options::DamageKind::Recovered, sheet.warnings);
-                let styles = sheet.styles;
-                build_paragraphs_symbols(
-                    &word_doc,
-                    &pieces,
-                    &fkp,
-                    fib.text_len,
-                    fib.lid,
-                    &chpx_runs,
-                    &section_ends,
-                    &styles,
-                    &symbols,
-                )
-            }
-        } else {
-            Vec::new()
+                &pieces,
+                fkp,
+                fib.text_len,
+                fib.lid,
+                &chpx_runs,
+                &section_ends,
+                &styles,
+                &symbols,
+            ),
+            None => Vec::new(),
         };
 
         let list_formatting = ListFormatting::parse(
@@ -950,7 +969,9 @@ fn symbol_runs(
         } else {
             Vec::new()
         };
-    SymbolRuns::from_runs(&resolve_chp_cp_runs(chpx_runs, pieces), &fonts, &styles, &paragraphs)
+    // Only the fonts are read from these runs, never their hidden-text flag.
+    let cp_runs = resolve_chp_cp_runs(chpx_runs, pieces, CharStyles::none());
+    SymbolRuns::from_runs(&cp_runs, &fonts, &styles, &paragraphs)
 }
 
 /// When the header's version is not a Word version its language is lost: take
@@ -1205,7 +1226,33 @@ fn embedded_word_main_text<R: Read + Seek>(
     if runs_work_too_large(&pieces, chpx_runs.iter().map(|r| (r.fc_start, r.fc_end))) {
         chpx_runs.clear();
     }
-    let excluded = resolve_excluded_cp_ranges_from_runs(&chpx_runs, &pieces, fib.text_len);
+    // Hidden text is left out of an embedded document as of the outer one,
+    // through its styles as well as its runs ([MS-DOC] §2.4.6.1).
+    let styles = parse_style_sheet(&table_stream, &fib).styles;
+    let para_styles = if styles.iter().any(|s| s.own_vanish.is_some())
+        && fib.fc_plcf_bte_papx != 0
+        && fib.lcb_plcf_bte_papx != 0
+    {
+        let fkp = parse_papx_paragraphs(
+            &word_doc,
+            &table_stream,
+            fib.fc_plcf_bte_papx,
+            fib.lcb_plcf_bte_papx,
+        );
+        if runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
+            Vec::new()
+        } else {
+            paragraph_style_ranges(&fkp, &pieces)
+        }
+    } else {
+        Vec::new()
+    };
+    let excluded = resolve_excluded_cp_ranges_from_runs(
+        &chpx_runs,
+        &pieces,
+        fib.text_len,
+        CharStyles::new(&styles, &para_styles),
+    );
     let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
     let raw = extract_text_range_excluding_symbols(
         &word_doc,

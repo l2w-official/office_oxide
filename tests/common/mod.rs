@@ -248,6 +248,8 @@ pub struct FibTweaks {
     pub chpx_runs: usize,
     /// The character property list of each of those runs.
     pub chpx_grpprl: Vec<u8>,
+    /// Runs per CHPX FKP page (`ChpxFkp.crun`); 0 writes 60.
+    pub chpx_runs_per_page: usize,
 }
 
 /// Build a synthetic `.doc`, optionally with subdocuments and FIB tweaks.
@@ -356,9 +358,14 @@ fn build_streams(
     let total_chars = units.len() as u32;
     // Text lives after the FIB pages (0..FIB_PAGES) and the N FKP pages.
     // Text lives after the FIB page (page 0) and the N FKP pages (pages 1..N).
-    // A CHPX FKP page holds at most 63 runs the reader accepts.
-    const CHPX_RUNS_PER_PAGE: usize = 60;
-    let chpx_pages = tweaks.chpx_runs.div_ceil(CHPX_RUNS_PER_PAGE);
+    // Runs per CHPX FKP page: 60 unless the test asks for more ([MS-DOC]
+    // `ChpxFkp.crun` allows up to 0x65).
+    let chpx_runs_per_page = if tweaks.chpx_runs_per_page == 0 {
+        60
+    } else {
+        tweaks.chpx_runs_per_page
+    };
+    let chpx_pages = tweaks.chpx_runs.div_ceil(chpx_runs_per_page);
     let text_offset = ((n + chpx_pages + FIB_PAGES) as u32) * 512;
 
     // ── 0Table stream: CLX (piece table) followed by PlcfBtePapx. ──
@@ -371,7 +378,7 @@ fn build_streams(
     let fc_chpx = table.len() as u32;
     if chpx_pages > 0 {
         for page in 0..=chpx_pages {
-            let cp = (page * CHPX_RUNS_PER_PAGE).min(tweaks.chpx_runs) as u32;
+            let cp = (page * chpx_runs_per_page).min(tweaks.chpx_runs) as u32;
             table.extend_from_slice(&(text_offset + 2 * cp).to_le_bytes());
         }
         for page in 0..chpx_pages {
@@ -463,8 +470,8 @@ fn build_streams(
         word_doc[0x00FA..0x00FE].copy_from_slice(&fc_chpx.to_le_bytes());
         word_doc[0x00FE..0x0102].copy_from_slice(&lcb_chpx.to_le_bytes());
         for page in 0..chpx_pages {
-            let first = page * CHPX_RUNS_PER_PAGE;
-            let crun = (tweaks.chpx_runs - first).min(CHPX_RUNS_PER_PAGE);
+            let first = page * chpx_runs_per_page;
+            let crun = (tweaks.chpx_runs - first).min(chpx_runs_per_page);
             let mut buf = [0u8; 512];
             for k in 0..=crun {
                 let fc = text_offset + 2 * (first + k) as u32;
@@ -531,6 +538,9 @@ pub struct Style<'a> {
     /// The `sprmCRgFtc2` operand in the style's own `UpxChpx`: the font-table
     /// index of the font the style gives characters outside U+0020..U+007F.
     pub ftc: Option<u16>,
+    /// The `sprmCFVanish` (0x083C, [MS-DOC] §2.6.1) ToggleOperand in the
+    /// style's own `UpxChpx`; `None` = the style states no hidden-text value.
+    pub vanish: Option<u8>,
 }
 
 #[allow(dead_code)]
@@ -544,6 +554,7 @@ impl<'a> Style<'a> {
             outline: None,
             kind: 1,
             ftc: None,
+            vanish: None,
         }
     }
     /// A user-defined style based on `base`.
@@ -555,12 +566,19 @@ impl<'a> Style<'a> {
             outline: None,
             kind: 1,
             ftc: None,
+            vanish: None,
         }
     }
     /// The same style, giving characters outside U+0020..U+007F the font at
     /// index `ftc` of the font table.
     pub fn font(mut self, ftc: u16) -> Self {
         self.ftc = Some(ftc);
+        self
+    }
+    /// The same style, stating hidden text (`sprmCFVanish`) with the
+    /// ToggleOperand `operand` ([MS-DOC] §2.9.339) in its own `UpxChpx`.
+    pub fn hidden(mut self, operand: u8) -> Self {
+        self.vanish = Some(operand);
         self
     }
     /// The same style with a different style kind (`stk`).
@@ -589,8 +607,9 @@ fn lpstd(style: &Style) -> Vec<u8> {
     // A paragraph style holds a `UpxPapx` and then a `UpxChpx`; a character
     // style holds a `UpxChpx` only. Each is present when it has something to say
     // (a paragraph style's `UpxPapx` is then empty but for its `istd`).
-    let has_papx = style.kind == 1 && (style.outline.is_some() || style.ftc.is_some());
-    let has_chpx = matches!(style.kind, 1 | 2) && style.ftc.is_some();
+    let states_chp = style.ftc.is_some() || style.vanish.is_some();
+    let has_papx = style.kind == 1 && (style.outline.is_some() || states_chp);
+    let has_chpx = matches!(style.kind, 1 | 2) && states_chp;
     let cupx = u16::from(has_papx) + u16::from(has_chpx);
     std[4..6].copy_from_slice(&cupx.to_le_bytes());
     let units: Vec<u16> = style.name.encode_utf16().collect();
@@ -611,13 +630,20 @@ fn lpstd(style: &Style) -> Vec<u8> {
         std.extend_from_slice(&0u16.to_le_bytes()); // UpxPapx.istd
         std.extend_from_slice(&grpprl);
     }
-    if let (true, Some(ftc)) = (has_chpx, style.ftc) {
+    if has_chpx {
         if std.len() % 2 == 1 {
             std.push(0);
         }
-        let ftc = ftc.to_le_bytes();
-        std.extend_from_slice(&4u16.to_le_bytes()); // cbUpx
-        std.extend_from_slice(&[0x51, 0x4A, ftc[0], ftc[1]]); // sprmCRgFtc2
+        let mut grpprl = Vec::new();
+        if let Some(ftc) = style.ftc {
+            let ftc = ftc.to_le_bytes();
+            grpprl.extend_from_slice(&[0x51, 0x4A, ftc[0], ftc[1]]); // sprmCRgFtc2
+        }
+        if let Some(operand) = style.vanish {
+            grpprl.extend_from_slice(&[0x3C, 0x08, operand]); // sprmCFVanish
+        }
+        std.extend_from_slice(&(grpprl.len() as u16).to_le_bytes()); // cbUpx
+        std.extend_from_slice(&grpprl);
     }
     let mut out = (std.len() as u16).to_le_bytes().to_vec();
     out.extend_from_slice(&std);
@@ -670,6 +696,7 @@ pub fn heading_style_sheet() -> Vec<u8> {
             outline: None,
             kind: 1,
             ftc: None,
+            vanish: None,
         });
     }
     let mut d = style_sheet(&styles);
