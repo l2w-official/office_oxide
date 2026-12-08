@@ -44,8 +44,12 @@ pub struct StyleDef {
     pub own_ftc_other: Option<u16>,
     /// The `sprmCFVanish` (0x083C, [MS-DOC] §2.6.1) ToggleOperand this
     /// style's own `UpxChpx` states, `None` when it states none (it may
-    /// inherit hidden text from `base`). See [`style_vanish`].
+    /// inherit hidden text from `base`). See [`style_vanish`]. An operand
+    /// that is not a ToggleOperand states nothing (see `own_vanish_ignored`).
     pub own_vanish: Option<u8>,
+    /// The style's own `UpxChpx` carries a `sprmCFVanish` operand that is not
+    /// a ToggleOperand ([MS-DOC] §2.9.327), ignored. Kept to report it.
+    pub own_vanish_ignored: bool,
     /// The name exposed on `Paragraph::style`, worked out once when the style
     /// sheet is parsed (see [`assign_display_names`]) so that a lookup per
     /// paragraph does not re-examine a name that can be tens of kilobytes.
@@ -336,6 +340,7 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             stk,
             own_ftc_other: own_chp.as_ref().and_then(|c| c.ftc_other),
             own_vanish: own_chp.as_ref().and_then(|c| c.vanish_operand),
+            own_vanish_ignored: own_chp.as_ref().is_some_and(|c| c.vanish_ignored),
             display_name: None,
         });
         pos += cb_std;

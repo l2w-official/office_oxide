@@ -902,7 +902,8 @@ pub(crate) fn is_relative_toggle(operand: u8) -> bool {
     operand & 0x80 != 0
 }
 
-/// Whether a ToggleOperand is one [MS-DOC] §2.9.327 defines.
+/// Whether a ToggleOperand is one [MS-DOC] §2.9.327 defines: `0x00`, `0x01`,
+/// `0x80` or `0x81`.
 pub(crate) fn is_valid_toggle(operand: u8) -> bool {
     matches!(operand, 0x00 | 0x01 | 0x80 | 0x81)
 }
@@ -960,6 +961,10 @@ pub struct ChpProps {
     /// grpprl carried, `None` when it carried none. `0x80`/`0x81` are relative
     /// to the style's value (§2.9.327), which only the style sheet knows.
     pub vanish_operand: Option<u8>,
+    /// A `sprmCFVanish` (0x083C) operand that is not a ToggleOperand
+    /// ([MS-DOC] §2.9.327) was ignored: it states nothing, so the text keeps
+    /// the hidden-text value it had. Kept only to report the damage.
+    pub vanish_ignored: bool,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
     /// `sprmCFSmallCaps` (0x083A): displayed in small capitals.
@@ -1006,6 +1011,7 @@ impl ChpProps {
             ftc_other: None,
             istd_char: None,
             vanish_operand: None,
+            vanish_ignored: false,
             ..self.clone()
         }
     }
@@ -1207,6 +1213,14 @@ chp_sprm_dispatch! {
     /// ToggleOperand (1 byte, spra 0): hidden text.
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
         if let Some(&b) = operand.first() {
+            // [MS-DOC] §2.9.327 defines no other operand. Hidden text decides
+            // whether text is read at all, so a corrupt operand states nothing
+            // rather than being read as POI's `getCHPFlag` reads it (a
+            // high-bit value as relative), which hid whole styles.
+            if !is_valid_toggle(b) {
+                props.vanish_ignored = true;
+                return;
+            }
             // `0x80`/`0x81` are relative to the style's value ([MS-DOC]
             // §2.9.327), not to an earlier operand, and no style is known
             // here: a relative operand leaves the run shown, as hiding takes
@@ -2294,6 +2308,13 @@ mod tests {
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]), (false, Some(0x80)));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]), (false, Some(0x00)));
         assert_eq!(with(&[]), (false, None));
+        // An operand no ToggleOperand has states nothing, and is reported.
+        for corrupt in [0x02, 0x05, 0x7F, 0x82, 0x83, 0xFF] {
+            assert_eq!(with(&[0x3C, 0x08, corrupt]), (false, None), "{corrupt:#04X}");
+            assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, corrupt]), (true, Some(0x01)));
+            assert!(extract_chp_props(&[0x3C, 0x08, corrupt]).vanish_ignored);
+        }
+        assert!(!extract_chp_props(&[0x3C, 0x08, 0x81]).vanish_ignored);
         // sprmCIstd, sprmCPlain and sprmCMajority reset it to the style's.
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x30, 0x4A, 0x01, 0x00]), (false, None));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x33, 0x2A, 0x00]), (false, None));

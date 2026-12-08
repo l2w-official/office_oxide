@@ -76,6 +76,14 @@ pub(crate) fn has_relative_vanish(runs: &[FkpRun]) -> bool {
     })
 }
 
+/// How many runs carry a `sprmCFVanish` operand that is not a ToggleOperand
+/// ([MS-DOC] §2.9.327), which states nothing and is ignored.
+pub(crate) fn count_ignored_vanish(runs: &[FkpRun]) -> usize {
+    runs.iter()
+        .filter(|r| extract_chp_props(&r.grpprl).vanish_ignored)
+        .count()
+}
+
 /// A run's hidden-text flag from its own operand and the style value beneath
 /// it, `None` when that value is unknown: then a relative operand leaves the
 /// run shown, since hiding text takes certainty.

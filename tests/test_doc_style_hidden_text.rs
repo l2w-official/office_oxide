@@ -31,8 +31,9 @@ fn para(text: &'static str) -> Para {
 /// paragraph style based on it that states nothing itself (istd 2), a
 /// character style that hides its text (istd 3), a character style that
 /// states nothing (istd 4), a character style whose `0x81` flips the value
-/// beneath it (istd 5), and a paragraph style with an operand no
-/// ToggleOperand has (istd 6).
+/// beneath it (istd 5), and paragraph styles with an operand no
+/// ToggleOperand has: over a visible style (istd 6, 7 and 8, the last two
+/// with the high bit set) and over a hidden one (istd 9).
 fn styles() -> Vec<Style<'static>> {
     vec![
         Style::new(0, "Normal"),
@@ -42,6 +43,9 @@ fn styles() -> Vec<Style<'static>> {
         Style::based_on("Plain Run", 0).kind(2).font(0),
         Style::based_on("Flip Run", 0).kind(2).hidden(0x81),
         Style::based_on("Corrupt Hidden", 0).hidden(0x05),
+        Style::based_on("Corrupt High", 0).hidden(0x83),
+        Style::based_on("Corrupt Max", 0).hidden(0xFF),
+        Style::based_on("Corrupt Over Hidden", 1).hidden(0x05),
     ]
 }
 
@@ -317,14 +321,55 @@ fn test_doc_vanish_before_a_style_reset_in_the_same_list_does_not_count() {
 }
 
 /// A style's `sprmCFVanish` with an operand no ToggleOperand has ([MS-DOC]
-/// §2.9.327) is read as POI reads it, as "off": a corrupt operand never
-/// hides whole paragraphs, and the file says the style sheet is damaged.
+/// §2.9.327 defines only `0x00`, `0x01`, `0x80` and `0x81`) states nothing:
+/// the style takes its base style's value. Reading a high-bit operand such as
+/// `0x83` or `0xFF` as relative hid every paragraph of a style based on a
+/// visible one, while the warning said that text was shown.
 #[test]
-fn test_doc_style_with_a_corrupt_vanish_operand_shows_its_text_and_warns() {
-    let paras = [para("Shown styled."), para("Shown after.")];
-    let doc = open_patched(&paras, &[6, 0], &style_sheet(&styles()), FibTweaks::default(), |_| {});
-    for (name, text) in outputs(&doc) {
-        assert!(text.contains("Shown styled."), "{name}: {text:?}");
+fn test_doc_style_with_a_corrupt_vanish_operand_states_nothing_and_warns() {
+    for istd in [7, 8, 6] {
+        let paras = [para("Shown styled."), para("Shown after.")];
+        let doc =
+            open_patched(&paras, &[istd, 0], &style_sheet(&styles()), FibTweaks::default(), |_| {});
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown styled."), "istd {istd} {name}: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("hidden-text") && w.contains("ignored")),
+            "istd {istd}: {warnings:?}"
+        );
     }
-    assert!(warnings(&doc).iter().any(|w| w.contains("hidden-text")), "{:?}", warnings(&doc));
+    // Over a hidden base style the text stays hidden: the operand says nothing.
+    let paras = [para("Secret styled"), para("Shown after.")];
+    assert_left_out_then_kept(&paras, &[9, 0], 0, &[], "Secret");
+}
+
+/// A run's own `sprmCFVanish` with an operand no ToggleOperand has states
+/// nothing either: the run takes its style's value, and the file says so.
+#[test]
+fn test_doc_run_with_a_corrupt_vanish_operand_takes_its_style_value() {
+    for operand in [0x83, 0xFF, 0x05] {
+        let grpprl = [0x3C, 0x08, operand];
+        let paras = [para("Shown corrupt."), para("Shown after.")];
+        let doc = open(&paras, &[0, 0], 14, &grpprl, false);
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown corrupt."), "{operand:#04X} {name}: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("run(s)") && w.contains("ignored")),
+            "{operand:#04X}: {warnings:?}"
+        );
+        // In a hidden paragraph the run is hidden with it.
+        let paras = [para("Secret corrupt"), para("Shown after.")];
+        for (name, text) in outputs(&open(&paras, &[1, 0], 14, &grpprl, false)) {
+            assert!(!text.contains("Secret"), "{operand:#04X} {name}: {text:?}");
+            assert!(text.contains("Shown after."), "{operand:#04X} {name}: {text:?}");
+        }
+    }
 }
