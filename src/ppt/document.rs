@@ -43,6 +43,9 @@ pub struct PptDocument {
     /// `false` when a stream the deck's text comes from ("PowerPoint
     /// Document", "Current User") was read short of its declared size.
     text_complete: bool,
+    /// Per slide, how many of its runs, from the first, are its own text;
+    /// the rest are copies and notes (see `DeckText::own_runs`).
+    own_runs: Vec<usize>,
 }
 
 impl PptDocument {
@@ -121,6 +124,7 @@ impl PptDocument {
             summary_properties,
             warnings,
             text_complete,
+            own_runs: deck.own_runs,
         })
     }
 
@@ -207,32 +211,88 @@ impl PptDocument {
     }
 
     /// Convert to markdown.
+    ///
+    /// The slides and copies are those the reader kept under the text
+    /// budget, held to it again at their Markdown size, which escapes can
+    /// make longer than their text: by the same rule, every slide's own
+    /// Markdown first, in order, the deck ending at the first that does not
+    /// fit; then each copy on the slides kept (header and footer, master
+    /// text, the notes page's header and footer), when it fits what is
+    /// left. What is cut is said at the end.
     pub fn to_markdown(&self) -> String {
-        let mut out = String::new();
+        // Per slide, its own Markdown, and each copy's, by run.
+        let mut slides: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        let mut budget = crate::limits::TextBudget::new();
+        // Charge `chars` when they fit; one that does not is left out alone,
+        // spending nothing.
+        let mut cut = false;
+        let mut charge_if_fits = |chars: usize| {
+            let fits = budget.fits(chars) && budget.charge(chars);
+            cut |= !fits;
+            fits
+        };
         for (i, slide) in self.slides.iter().enumerate() {
+            let own_runs = self
+                .own_runs
+                .get(i)
+                .copied()
+                .unwrap_or(slide.text_runs.len());
+            let mut own = String::new();
             if i > 0 {
-                out.push('\n');
+                own.push('\n');
             }
-            out.push_str(&format!("## Slide {}\n\n", i + 1));
-
-            for run in &slide.text_runs {
-                match run.text_type {
-                    TextType::Title | TextType::CenterTitle => {
-                        out.push_str("### ");
-                        out.push_str(&markdown_run_text(&run.text));
-                        out.push_str("\n\n");
-                    },
-                    // The presenter's notes stay out of the main content; the
-                    // notes page's printed header and footer do not.
-                    TextType::Notes if !run.is_notes_page_furniture() => {},
-                    _ => {
-                        out.push_str(&markdown_run_text(&run.text));
-                        out.push_str("\n\n");
-                    },
+            own.push_str(&format!("## Slide {}\n\n", i + 1));
+            let mut copies = Vec::new();
+            for (r, run) in slide.text_runs.iter().enumerate() {
+                let md = run_markdown(run);
+                if r < own_runs {
+                    own.push_str(md.as_deref().unwrap_or_default());
+                } else {
+                    copies.push(md);
                 }
             }
+            if !charge_if_fits(own.chars().count()) {
+                break;
+            }
+            slides.push((own, copies));
+        }
+        let mut out = String::new();
+        let kept: Vec<Vec<bool>> = slides
+            .iter()
+            .map(|(_, copies)| {
+                copies
+                    .iter()
+                    .map(|md| {
+                        md.as_ref()
+                            .is_some_and(|md| charge_if_fits(md.chars().count()))
+                    })
+                    .collect()
+            })
+            .collect();
+        for ((own, copies), kept) in slides.iter().zip(&kept) {
+            out.push_str(own);
+            for (md, _) in copies.iter().zip(kept).filter(|(_, keep)| **keep) {
+                out.push_str(md.as_deref().unwrap_or_default());
+            }
+        }
+        if cut {
+            out.push_str(&budget.notice());
+            out.push('\n');
         }
         out
+    }
+}
+
+/// One run's Markdown, ended by a blank line; `None` for the presenter's
+/// notes, which stay out of the main content (the notes page's printed
+/// header and footer do not).
+fn run_markdown(run: &TextRun) -> Option<String> {
+    match run.text_type {
+        TextType::Title | TextType::CenterTitle => {
+            Some(format!("### {}\n\n", markdown_run_text(&run.text)))
+        },
+        TextType::Notes if !run.is_notes_page_furniture() => None,
+        _ => Some(format!("{}\n\n", markdown_run_text(&run.text))),
     }
 }
 
@@ -576,6 +636,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: Vec::new(),
         };
@@ -600,6 +661,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![
                 SlideText {
@@ -645,6 +707,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![
@@ -679,6 +742,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![
@@ -728,6 +792,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
         };
         let ir = crate::convert_ppt::ppt_to_ir(&doc);
@@ -748,6 +813,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(
                 TextType::Body,
@@ -787,6 +853,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(
                 TextType::Body,
@@ -812,6 +879,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(
                 TextType::CenterTitle,
@@ -847,6 +915,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(
                 TextType::Other,
@@ -868,6 +937,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::Title, "My Slide")])],
         };
@@ -890,6 +960,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![
                 (TextType::from_u32(6), "BSE in the US"), // real title
@@ -936,6 +1007,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -966,6 +1038,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::CenterTitle, "Centered")])],
         };
@@ -988,6 +1061,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![
                 (TextType::Title, "Title"),
@@ -1026,6 +1100,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::Body, "Just body text")])],
         };
@@ -1044,6 +1119,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![
                 (TextType::Notes, "First note"),
@@ -1084,6 +1160,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![
                 (TextType::Body, "Body text"),
@@ -1109,6 +1186,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::Notes, "Speaker note")])],
         };
@@ -1130,6 +1208,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::Other, "misc text")])],
         };
@@ -1146,6 +1225,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![make_slide(vec![(TextType::Body, "content")])],
         };
@@ -1163,6 +1243,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
         };
         let ir = crate::convert_ppt::ppt_to_ir(&doc);
@@ -1179,6 +1260,7 @@ mod tests {
             has_macros: false,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             summary_properties: Some(crate::cfb::SummaryProperties {
                 title: Some("Declared Title".to_string()),
@@ -1212,6 +1294,7 @@ mod tests {
             has_macros: false,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             summary_properties: Some(crate::cfb::SummaryProperties {
                 title: Some(String::new()),
@@ -1240,6 +1323,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -1290,6 +1374,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -1353,6 +1438,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -1394,6 +1480,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -1431,6 +1518,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 text_runs: vec![TextRun {
@@ -1483,6 +1571,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 tables: vec![TableBlock {
@@ -1545,6 +1634,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![
                 SlideText {
@@ -1599,6 +1689,7 @@ mod tests {
             summary_properties: None,
             warnings: crate::core::notice::Notices::new(),
             text_complete: true,
+            own_runs: Vec::new(),
             master_text: Vec::new(),
             slides: vec![SlideText {
                 ..Default::default()
