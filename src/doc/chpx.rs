@@ -66,21 +66,39 @@ impl<'a> CharStyles<'a> {
     }
 }
 
-/// Whether any run carries a relative `sprmCFVanish` operand (`0x80`/`0x81`,
-/// [MS-DOC] §2.9.327): the runs whose hidden-text flag needs the styles.
-pub(crate) fn has_relative_vanish(runs: &[FkpRun]) -> bool {
-    runs.iter().any(|r| {
-        extract_chp_props(&r.grpprl)
+/// Every character `grpprl` that can set a run's properties: each run's
+/// CHPX, and each piece's property modifier (`Pcd.prm`, resolved into
+/// `Piece::prm_grpprl`), which [MS-DOC] §2.4.6.6 applies over the CHPX of
+/// the characters the piece holds (see `apply_piece_prms`).
+fn character_grpprls<'a>(
+    runs: &'a [FkpRun],
+    pieces: &'a [Piece],
+) -> impl Iterator<Item = &'a [u8]> {
+    runs.iter().map(|r| r.grpprl.as_slice()).chain(
+        pieces
+            .iter()
+            .filter(|p| !p.prm_grpprl.is_empty() && p.cp_end > p.cp_start)
+            .map(|p| p.prm_grpprl.as_slice()),
+    )
+}
+
+/// Whether any run or piece modifier carries a relative `sprmCFVanish`
+/// operand (`0x80`/`0x81`, [MS-DOC] §2.9.327): the text whose hidden-text
+/// flag needs the styles.
+pub(crate) fn has_relative_vanish(runs: &[FkpRun], pieces: &[Piece]) -> bool {
+    character_grpprls(runs, pieces).any(|grpprl| {
+        extract_chp_props(grpprl)
             .vanish_operand
             .is_some_and(super::sprm::is_relative_toggle)
     })
 }
 
-/// How many runs carry a `sprmCFVanish` operand that is not a ToggleOperand
-/// ([MS-DOC] §2.9.327), which states nothing and is ignored.
-pub(crate) fn count_ignored_vanish(runs: &[FkpRun]) -> usize {
-    runs.iter()
-        .filter(|r| super::sprm::has_ignored_vanish(&r.grpprl))
+/// How many runs and piece modifiers carry a `sprmCFVanish` operand that is
+/// not a ToggleOperand ([MS-DOC] §2.9.327), which states nothing and is
+/// ignored.
+pub(crate) fn count_ignored_vanish(runs: &[FkpRun], pieces: &[Piece]) -> usize {
+    character_grpprls(runs, pieces)
+        .filter(|grpprl| super::sprm::has_ignored_vanish(grpprl))
         .count()
 }
 
@@ -416,7 +434,7 @@ pub(crate) fn relative_vanish_unresolved(
     pieces: &[Piece],
     styles: CharStyles,
 ) -> bool {
-    if !has_relative_vanish(runs) {
+    if !has_relative_vanish(runs, pieces) {
         return false;
     }
     if !styles.resolves_relative_vanish() {

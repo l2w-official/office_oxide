@@ -1322,12 +1322,12 @@ fn hidden_text_warnings(
              the style they are based on"
         ));
     }
-    let corrupt_runs = super::chpx::count_ignored_vanish(runs);
+    let corrupt_runs = super::chpx::count_ignored_vanish(runs, pieces);
     if corrupt_runs > 0 {
         out.push(format!(
-            "{corrupt_runs} character run(s) state a hidden-text operand (sprmCFVanish) that is \
-             not a valid ToggleOperand; it is ignored, and their text takes the hidden-text \
-             value of its style"
+            "{corrupt_runs} character run(s) or piece modifier(s) state a hidden-text operand \
+             (sprmCFVanish) that is not a valid ToggleOperand; it is ignored, and their text \
+             takes the hidden-text value of its style"
         ));
     }
     if super::chpx::relative_vanish_unresolved(runs, pieces, char_styles) {
