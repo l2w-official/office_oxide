@@ -314,3 +314,53 @@ fn test_doc_hidden_paragraph_mark_in_a_story_still_separates_the_text() {
         assert!(!text.contains("oneGlued"), "{name} glued two paragraphs: {text:?}");
     }
 }
+
+/// Deleted text in a story is cut out with its paragraph mark, as in the
+/// main text: a deleted paragraph is gone from the accepted view. Keeping
+/// the mark, as hidden text keeps it, left an empty paragraph behind.
+#[test]
+fn test_doc_deleted_paragraph_in_a_story_leaves_no_mark() {
+    let subdocs = Subdocs {
+        textboxes: "Kept one\rDeleted para\rKept two",
+        ..Default::default()
+    };
+    let base = MAIN.len() as u32 + 1;
+    let story_len = subdocs.textboxes.len() as u32 + 1;
+    let open = |grpprl: &[u8]| {
+        let tweaks = FibTweaks {
+            // "Deleted para" and its mark.
+            chpx_runs: "Deleted para\r".len(),
+            chpx_grpprl: grpprl.to_vec(),
+            chpx_first_cp: base + "Kept one\r".len() as u32,
+            plcf_txbx_txt: vec![0, story_len - 1, story_len],
+            ..Default::default()
+        };
+        let paras = [Para {
+            text: MAIN,
+            terminator: '\r',
+            grpprl: Vec::new(),
+        }];
+        let (word_doc, table) = build_streams_with_styles_and_subdocs(
+            &paras,
+            &[0],
+            &style_sheet(&styles()),
+            &subdocs,
+            tweaks,
+        );
+        Document::from_reader(
+            Cursor::new(common::build_doc_from_streams(&word_doc, &table)),
+            DocumentFormat::Doc,
+        )
+        .expect("synthetic .doc must parse")
+        .plain_text()
+    };
+    let text = open(&DELETED);
+    assert!(!text.contains("Deleted"), "{text:?}");
+    assert!(
+        text.contains("Kept one\nKept two"),
+        "a deleted paragraph left its mark: {text:?}"
+    );
+    // Hidden, the same paragraph keeps its mark.
+    let text = open(&VANISH);
+    assert!(text.contains("Kept one\n\nKept two"), "{text:?}");
+}
