@@ -445,7 +445,8 @@ pub fn extract_text_range_excluding_symbols(
 pub(crate) const EXCLUDED_CP_MASK: char = '\x01';
 
 /// As [`extract_text_range_excluding_symbols`], but each excluded character
-/// becomes one [`EXCLUDED_CP_MASK`] instead of disappearing.
+/// becomes one [`EXCLUDED_CP_MASK`] instead of disappearing; a structural
+/// mark (see [`is_structural_mark`]) is kept, as the flat text keeps it.
 ///
 /// A subdocument is cut into its stories (`PlcfHdd`, `PlcfandTxt`,
 /// `PlcftxbxTxt`) at CP offsets into its raw text. Removing excluded text
@@ -483,7 +484,13 @@ pub(crate) fn extract_text_range_masking_symbols(
         if ex_end > from {
             // As many masks as the range reads characters: nothing is written
             // for a CP no piece backs, as for text that is read.
-            text.extend(extract(from, ex_end).chars().map(|_| EXCLUDED_CP_MASK));
+            text.extend(extract(from, ex_end).chars().map(|c| {
+                if is_structural_mark(c) {
+                    c
+                } else {
+                    EXCLUDED_CP_MASK
+                }
+            }));
         }
         cursor = cursor.max(ex_end);
     }

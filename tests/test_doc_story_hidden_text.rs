@@ -4,7 +4,7 @@
 //! [MS-DOC] §2.4.1 puts every story in the one character space the piece
 //! table addresses, and the CHPX FKPs (§2.9.35) and PAPX FKPs cover all of
 //! it, not only the main text. A run whose `sprmCFVanish` (0x083C, §2.6.1)
-//! is on, a paragraph whose style hides it (§2.4.6.1), and a run marked
+//! is on, a paragraph whose style hides it (§2.4.6.6), and a run marked
 //! deleted by `sprmCFRMarkDel` (0x0800, §2.6.1) are left out of every story
 //! the same way they are left out of the main text, unless the caller asks
 //! for hidden or deleted text.
@@ -271,4 +271,46 @@ fn test_doc_hidden_text_does_not_move_the_next_story_boundary() {
     let ir = doc.to_ir();
     assert_eq!(header_footer_text(&ir.sections[0].header), "Head.");
     assert_eq!(header_footer_text(&ir.sections[0].footer), "Foot words.");
+}
+
+/// A hidden paragraph mark in a story still separates the paragraphs on
+/// either side of it ([MS-DOC] §2.4.1), as it does in the main text: leaving
+/// it out glued the last word of one to the first word of the next.
+#[test]
+fn test_doc_hidden_paragraph_mark_in_a_story_still_separates_the_text() {
+    let subdocs = Subdocs {
+        textboxes: "Glued one\rGlued two",
+        ..Default::default()
+    };
+    let base = MAIN.len() as u32 + 1;
+    let story_len = subdocs.textboxes.len() as u32 + 1;
+    let tweaks = FibTweaks {
+        // The one hidden character is the mark after "Glued one".
+        chpx_runs: 1,
+        chpx_grpprl: VANISH.to_vec(),
+        chpx_first_cp: base + "Glued one".len() as u32,
+        plcf_txbx_txt: vec![0, story_len - 1, story_len],
+        ..Default::default()
+    };
+    let paras = [Para {
+        text: MAIN,
+        terminator: '\r',
+        grpprl: Vec::new(),
+    }];
+    let (word_doc, table) = build_streams_with_styles_and_subdocs(
+        &paras,
+        &[0],
+        &style_sheet(&styles()),
+        &subdocs,
+        tweaks,
+    );
+    let doc = Document::from_reader(
+        Cursor::new(common::build_doc_from_streams(&word_doc, &table)),
+        DocumentFormat::Doc,
+    )
+    .expect("synthetic .doc must parse");
+    for (name, text) in outputs(&doc) {
+        assert!(text.contains("Glued one") && text.contains("Glued two"), "{name}: {text:?}");
+        assert!(!text.contains("oneGlued"), "{name} glued two paragraphs: {text:?}");
+    }
 }
