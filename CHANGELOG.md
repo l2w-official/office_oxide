@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Slide layout and master text is part of each slide that shows it, in `.pptx` and `.ppt`.** 0.1.17 gathered the static text of layouts and masters into a trailing "Slide Master" section after the slides, so section N no longer named slide N and nothing said which slides showed the text. Each slide now carries the layout and master text it shows, after its own text, on every surface (`plain_text`, `to_markdown`, the IR): `.pptx` honours `showMasterSp` on the slide and its layout (ECMA-376 Part 1 §19.3.1.38), and `.ppt` honours `SlideAtom.slideFlags.fMasterObjects` ([MS-PPT]). A text on both the layout and the master appears once per slide. `.ppt` reads per-slide footers, and a notes page that shows its Notes Master's objects keeps the notes header, footer and date. `pptx::layout::MASTER_TEXT_SECTION_TITLE` is deprecated.
+- **A copy past the text budget is left off its slide alone.** Each copy of master or layout text, of a deck-wide header or footer, or of a shared notes page is charged to the text budget with its formatting, after the slide's own text. One that does not fit is left off that slide, the output is marked cut, and later slides keep their own text; before, one oversized copy ended the deck. `.pptx` plain text, Markdown and the IR leave off the same copies.
+
+### Fixed
+
+- **Legacy `.doc`: hidden text set by a style is left out.** A paragraph style or character style that hides its text (`sprmCFVanish`, through the `istdBase` chain, [MS-DOC] §2.4.6.6) now hides it, and a run's `0x80`/`0x81` operand is read relative to its styles (§2.9.327). Where the style value cannot be known (no style sheet, no paragraph styles, or text no paragraph covers), a relative operand leaves its text shown and the file says so. An operand that is not a ToggleOperand states nothing and is reported. `sprmCIstd` and `sprmCPlain` reset hidden text to the style's value, and `sprmCMajority` does so only where the run's value equals the one its list states and the character style is the default. Hidden text keeps its paragraph, cell, line and page marks so the text around it stays apart; deleted text is cut out with its marks.
+- **Legacy `.doc`: hidden and deleted text is left out of footnotes, endnotes, headers and footers, comments and text boxes,** as it is out of the main text, unless `include_hidden_text` or `include_deleted_text` asks for it.
+- **Legacy `.doc`: a CHPX FKP page of 64 to 101 runs is read.** Such a page was refused whole and every run on it lost its character properties.
+
 ## [0.1.17] - 2026-11-10
 
 ### Added
