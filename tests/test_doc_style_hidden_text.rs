@@ -373,3 +373,37 @@ fn test_doc_run_with_a_corrupt_vanish_operand_takes_its_style_value() {
         }
     }
 }
+
+/// `sprmCMajority` (0xCA47, [MS-DOC] §2.6.1) resets a property to the
+/// paragraph style's only where the text's value equals the value its
+/// CMajorityOperand list states (§2.9.39; the default when it states none),
+/// and MUST be ignored under any character style but the default (`istd` 10).
+/// Resetting unconditionally hid a run whose own `sprmCFVanish 0x00` shows
+/// it inside a hidden-styled paragraph.
+#[test]
+fn test_doc_majority_resets_hidden_text_only_where_the_values_match() {
+    let paras = [para("Run majority."), para("Secret styled")];
+    let shown_in_hidden_paragraph = |grpprl: &[u8], expect_shown: bool| {
+        for (name, text) in outputs(&open(&paras, &[1, 1], 14, grpprl, false)) {
+            assert_eq!(
+                text.contains("Run majority."),
+                expect_shown,
+                "{grpprl:02X?} {name}: {text:?}"
+            );
+            assert!(!text.contains("Secret"), "{grpprl:02X?} {name}: {text:?}");
+        }
+    };
+    // Shown by the run (0x00); the list says hidden (0x01): no match, shown.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x01], true);
+    // The list says shown, as the run is: reset to the hidden style.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x00], false);
+    // A list stating no hidden text compares with the default, shown: reset.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x00], false);
+    // Under a character style other than istd 10 the SPRM is ignored.
+    shown_in_hidden_paragraph(
+        &[
+            0x30, 0x4A, 0x04, 0x00, 0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x00,
+        ],
+        true,
+    );
+}
