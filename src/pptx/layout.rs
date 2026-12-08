@@ -11,13 +11,30 @@
 //! so HTML) carry it in that slide, after the slide's own text, each
 //! distinct text once per slide ([`PptxDocument::static_text_for_slide`]).
 //! The deck keeps exactly one section per slide, so section `n` is slide
-//! `n`. Under the text budget ([`crate::limits::set_max_text_chars`]) every
-//! slide's own text is charged before any copy, so a copy never costs a
-//! slide its own text: a copy that does not fit what the slides leave is
-//! left off its slide alone, and the slides past the first whose own text
-//! does not fit are cut. Every rendering keeps the same slides and copies;
-//! Markdown, being longer, may cut more. Leaving the text out (the python-pptx default) loses text that is
+//! `n`. Leaving the text out (the python-pptx default) loses text that is
 //! visibly on the slides and that Apache POI/Tika extract.
+//!
+//! Under the text budget ([`crate::limits::set_max_text_chars`]) one rule
+//! holds for `.pptx` and `.ppt` alike, in two passes:
+//!
+//! 1. A slide's **own text** — its shapes, its chart and SmartArt frames,
+//!    the notes page it names and its comments — is charged slide by slide,
+//!    in order, and the deck ends, with a notice, at the first slide whose
+//!    own text does not fit. That slide and every later one are cut; a
+//!    slide kept has all its own text.
+//! 2. Then each **copy** on the slides kept (layout and master static text
+//!    here; for a `.ppt`, header and footer text and the notes page's
+//!    header and footer as well) is charged in slide order when it fits
+//!    what the slides' own text left. One that does not fit is left off its
+//!    slide alone, with the notice, so a copy never costs a slide its own
+//!    text.
+//!
+//! [`PptxDocument::plain_text`], [`PptxDocument::to_markdown`] and the IR
+//! keep the same slides and copies. Markdown is charged again at its own,
+//! longer size and may cut more, with the notice. The IR keeps every kept
+//! slide's notes, comments and frame text; their copies' size in bytes
+//! (formatting and link targets included) is bounded by the memory budget,
+//! not by the text budget (see [`crate::limits::set_max_memory_bytes`]).
 //! [`PptxDocument::master_static_text`] is the deck-wide summary: each
 //! distinct text once.
 //!

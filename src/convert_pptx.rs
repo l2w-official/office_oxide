@@ -5,6 +5,7 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
     let _image_scope = crate::limits::begin_image_budget();
     let _scale = crate::limits::InputSizeScope::new(doc.input_bytes);
     let _text_scope = crate::limits::begin_copied_text_budget();
+    let _slide_text_scope = crate::limits::begin_slide_text_copies();
     // Slide size sits at presentation level — every slide in the
     // deck shares it.
     let page_setup = doc
@@ -16,13 +17,14 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
     let mut sections = Vec::new();
     // The slides, and the layout and master copies on each, that plain text
     // and markdown keep under the text budget: the IR keeps the same, and
-    // ends where they end. The copies kept are charged first to the one
-    // budget every copy in the IR is charged to, so the notes and comment
-    // copies below share what they leave.
+    // ends where they end. Each slide kept keeps its own text whole: its
+    // notes, comments and chart and SmartArt text, as plain text does. Only
+    // the bytes of their copies are bounded here, by the memory budget (see
+    // `crate::limits::begin_slide_text_copies`), never by the layout and
+    // master copies the plan has charged to the text budget.
     let static_copies = doc.static_copy_plan();
-    crate::limits::charge_copied_text(static_copies.copied_chars());
     // Converted notes, by the shared body they came from; their per-slide
-    // copies are charged to the copied-text budget.
+    // copies are charged to the slides' own-text copy allowance.
     let mut notes_cache: std::collections::HashMap<usize, (Vec<Element>, usize)> =
         std::collections::HashMap::new();
 
@@ -127,7 +129,7 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
                 (converted, chars)
             });
             // A copy that does not fit is left off this slide alone.
-            (!converted.is_empty() && crate::limits::charge_copied_text_if_fits(*chars))
+            (!converted.is_empty() && crate::limits::charge_slide_text_copy(*chars))
                 .then(|| converted.clone())
         });
 
@@ -135,11 +137,11 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
         // all. Carry them as endnotes so every renderer sees them.
         for (i, c) in slide.comments().enumerate() {
             // Each slide's endnotes are copies of the shared comments: charged
-            // to the document's copy budget, so a deck of many slides that name
-            // one large comments part cannot multiply it without bound.
-            // One that does not fit is left out alone.
+            // to the slides' own-text copy allowance, so a deck of many slides
+            // that name one large comments part cannot multiply it without
+            // bound. One that does not fit is left out alone.
             let cost = c.text.len() + 2 * c.author.as_ref().map_or(0, String::len);
-            if !crate::limits::charge_copied_text_if_fits(cost) {
+            if !crate::limits::charge_slide_text_copy(cost) {
                 continue;
             }
             elements.push(Element::Endnote(Note {
@@ -224,6 +226,7 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
     // The layout and master copies the text budget left off are cut too;
     // both notices name the same budget, so one is given.
     let copied_text_notice = crate::limits::copied_text_notice().or_else(|| static_copies.notice());
+    let slide_text_notice = crate::limits::slide_text_copies_notice();
     let mut ir = DocumentIR {
         metadata: Metadata {
             format: DocumentFormat::Pptx,
@@ -240,6 +243,7 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
             has_macros: doc.has_macros,
             text_truncated: doc.unreadable_loses_text()
                 || copied_text_notice.is_some()
+                || slide_text_notice.is_some()
                 || image_notice.is_some(),
             ..crate::core::core_properties::ooxml_metadata_extras(
                 cp,
@@ -260,6 +264,7 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
         );
         warnings.append(doc.unreadable_notices());
         warnings.push_all(Truncated, copied_text_notice);
+        warnings.push_all(Truncated, slide_text_notice);
         warnings.push_all(Truncated, crate::limits::image_budget_warning());
         ir.metadata.warnings = crate::core::notice::report(warnings);
     }
@@ -542,10 +547,10 @@ fn convert_shape(
             crate::pptx::GraphicContent::Text(ref lines) => {
                 // The part's lines are stored once and shared by every frame
                 // that names it; each frame's copy in the IR (a paragraph per
-                // line) is charged before it is made, and left out once the
-                // budget is spent.
+                // line) is charged before it is made to the slides' own-text
+                // copy allowance, and one that does not fit is left out.
                 let per_line = std::mem::size_of::<Element>() + std::mem::size_of::<TextSpan>();
-                let fits = crate::limits::charge_copied_text(crate::pptx::shape::lines_cost(
+                let fits = crate::limits::charge_slide_text_copy(crate::pptx::shape::lines_cost(
                     lines, per_line,
                 ));
                 let paras: Vec<Element> = lines
