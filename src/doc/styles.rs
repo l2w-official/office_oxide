@@ -489,14 +489,15 @@ pub fn style_ftc_other(styles: &[StyleDef], istd: u16) -> Option<u16> {
 
 /// Whether `istd`'s character properties hide text, given `inherited`, the
 /// value in force beneath the style: `false` for a paragraph style, the
-/// paragraph style's value for a character style ([MS-DOC] §2.4.6.1 applies
+/// paragraph style's value for a character style ([MS-DOC] §2.4.6.6 applies
 /// the paragraph style, then the character style, then the run's own CHPX).
 ///
-/// Each style's own `sprmCFVanish` ToggleOperand ([MS-DOC] §2.9.339) is
+/// Each style's own `sprmCFVanish` ToggleOperand ([MS-DOC] §2.9.327) is
 /// applied from the root of its `istdBase` chain down, `0x80`/`0x81` relative
-/// to the value its base gives. A chain longer than [`MAX_STYLE_CHAIN`] (a
-/// cycle) states nothing and leaves `inherited`; [`parse_stsh`] reports such
-/// chains.
+/// to the value its base gives. A style based on itself has no base, as
+/// Apache POI's `StyleSheet.createChp` reads it, and its own operand applies.
+/// A longer chain than [`MAX_STYLE_CHAIN`] (a cycle through other styles)
+/// states nothing and leaves `inherited`; [`parse_stsh`] reports such chains.
 pub fn style_vanish(styles: &[StyleDef], istd: u16, inherited: bool) -> bool {
     let mut chain = Vec::new();
     let mut current = Some(istd);
@@ -508,7 +509,7 @@ pub fn style_vanish(styles: &[StyleDef], istd: u16, inherited: bool) -> bool {
             return inherited;
         }
         chain.push(style.own_vanish);
-        current = style.base;
+        current = style.base.filter(|&base| base != i);
     }
     chain
         .into_iter()
@@ -1463,9 +1464,10 @@ mod tests {
         assert_eq!(style_own_ftc_other(&wide, 10), None);
     }
 
-    /// [MS-DOC] §2.9.339: a style's `0x80`/`0x81` hidden-text operand is
+    /// [MS-DOC] §2.9.327: a style's `0x80`/`0x81` hidden-text operand is
     /// relative to the value its base gives; a style stating nothing inherits;
-    /// a cyclic chain states nothing and leaves the value beneath it.
+    /// a style based on itself has no base; a cycle through other styles
+    /// states nothing and leaves the value beneath it.
     #[test]
     fn test_style_vanish_follows_the_base_chain_and_ends_on_a_cycle() {
         let style = |base: Option<u16>, own_vanish: Option<u8>| StyleDef {
@@ -1480,6 +1482,8 @@ mod tests {
             style(Some(2), Some(0x81)), // 3 the opposite of its base: shown
             style(Some(3), Some(0x81)), // 4 the opposite again: hidden
             style(Some(5), Some(0x01)), // 5 based on itself
+            style(Some(7), Some(0x01)), // 6 and 7 based on each other
+            style(Some(6), None),       // 7
         ];
         let hidden = |istd: u16, inherited: bool| style_vanish(&styles, istd, inherited);
         assert!(!hidden(0, false));
@@ -1487,7 +1491,8 @@ mod tests {
         assert!(hidden(1, false) && hidden(2, false));
         assert!(!hidden(3, false));
         assert!(hidden(4, false));
-        assert!(!hidden(5, false) && hidden(5, true), "a cycle states nothing");
+        assert!(hidden(5, false) && hidden(5, true), "its own operand applies");
+        assert!(!hidden(6, false) && hidden(6, true), "a cycle states nothing");
         assert!(!hidden(99, false), "an istd past the sheet states nothing");
     }
 }

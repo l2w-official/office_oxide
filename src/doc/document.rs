@@ -359,7 +359,7 @@ impl DocDocument {
         }
 
         // The style sheet and the PAPX FKP are read before any text: a
-        // paragraph or character style can hide text ([MS-DOC] §2.4.6.1), so
+        // paragraph or character style can hide text ([MS-DOC] §2.4.6.6), so
         // the flat text below needs them as much as the paragraphs do.
         let mut style_warnings = crate::core::notice::Notices::new();
         // The Data stream (if present) holds the pictures, decoded lazily, and
@@ -405,12 +405,20 @@ impl DocDocument {
             style_warnings.push_all(crate::options::DamageKind::Recovered, sheet.warnings);
         }
         let styles = sheet.styles;
-        let para_styles = match &fkp {
-            Some(fkp) if styles.iter().any(|s| s.own_vanish.is_some()) => {
+        // `None` when the paragraphs' styles cannot be read: a relative
+        // hidden-text operand then cannot be resolved (see `CharStyles`).
+        let para_styles = fkp.as_ref().map(|fkp| {
+            if styles.iter().any(|s| s.own_vanish.is_some()) {
                 paragraph_style_ranges(fkp, &pieces)
-            },
-            _ => Vec::new(),
-        };
+            } else {
+                Vec::new()
+            }
+        });
+        let char_styles = CharStyles::new(&styles, para_styles.as_deref());
+        work_warnings.push_all(
+            crate::options::DamageKind::Recovered,
+            hidden_text_warnings(&styles, &chpx_runs, char_styles),
+        );
 
         // Deleted revision-mark text (`sprmCFRMarkDel`) and hidden text
         // (`sprmCFVanish`, directly or through a style) are excluded from the
@@ -418,12 +426,8 @@ impl DocDocument {
         // view" policy the DOCX reader applies to `w:del` and `w:vanish`.
         // `build_paragraphs` applies the same exclusion to the structured
         // paragraphs.
-        let deleted_ranges = resolve_excluded_cp_ranges_from_runs(
-            &chpx_runs,
-            &pieces,
-            fib.text_len,
-            CharStyles::new(&styles, &para_styles),
-        );
+        let deleted_ranges =
+            resolve_excluded_cp_ranges_from_runs(&chpx_runs, &pieces, fib.text_len, char_styles);
         let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
         let raw_text = extract_text_range_excluding_symbols(
             &word_doc,
@@ -1227,32 +1231,29 @@ fn embedded_word_main_text<R: Read + Seek>(
         chpx_runs.clear();
     }
     // Hidden text is left out of an embedded document as of the outer one,
-    // through its styles as well as its runs ([MS-DOC] §2.4.6.1).
+    // through its styles as well as its runs ([MS-DOC] §2.4.6.6).
     let styles = parse_style_sheet(&table_stream, &fib).styles;
-    let para_styles = if styles.iter().any(|s| s.own_vanish.is_some())
-        && fib.fc_plcf_bte_papx != 0
-        && fib.lcb_plcf_bte_papx != 0
-    {
+    // `None` when the paragraphs' styles cannot be read (see `CharStyles`).
+    let para_styles = if !styles.iter().any(|s| s.own_vanish.is_some()) {
+        Some(Vec::new())
+    } else if fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
         let fkp = parse_papx_paragraphs(
             &word_doc,
             &table_stream,
             fib.fc_plcf_bte_papx,
             fib.lcb_plcf_bte_papx,
         );
-        if runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
-            Vec::new()
-        } else {
-            paragraph_style_ranges(&fkp, &pieces)
-        }
+        (!runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))))
+            .then(|| paragraph_style_ranges(&fkp, &pieces))
     } else {
-        Vec::new()
+        None
     };
-    let excluded = resolve_excluded_cp_ranges_from_runs(
-        &chpx_runs,
-        &pieces,
-        fib.text_len,
-        CharStyles::new(&styles, &para_styles),
-    );
+    let char_styles = CharStyles::new(&styles, para_styles.as_deref());
+    for warning in hidden_text_warnings(&styles, &chpx_runs, char_styles) {
+        notes.push(warning);
+    }
+    let excluded =
+        resolve_excluded_cp_ranges_from_runs(&chpx_runs, &pieces, fib.text_len, char_styles);
     let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
     let raw = extract_text_range_excluding_symbols(
         &word_doc,
@@ -1277,6 +1278,39 @@ struct EmbeddedRead {
     /// notice when the budget cut the story short, and the piece-table notice
     /// when its positions were out of order.
     notes: Vec<String>,
+}
+
+/// What could not be decided about hidden text: a style whose
+/// `sprmCFVanish` operand is not a ToggleOperand ([MS-DOC] §2.9.327), whose
+/// text is shown; and runs whose relative operand (`0x80`/`0x81`) needs a
+/// style value that could not be read, which are shown too.
+fn hidden_text_warnings(
+    styles: &[super::styles::StyleDef],
+    runs: &[FkpRun],
+    char_styles: CharStyles,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let corrupt = styles
+        .iter()
+        .filter(|s| {
+            s.own_vanish
+                .is_some_and(|op| !super::sprm::is_valid_toggle(op))
+        })
+        .count();
+    if corrupt > 0 {
+        out.push(format!(
+            "{corrupt} style(s) state a hidden-text operand (sprmCFVanish) that is not a valid \
+             ToggleOperand; their text is shown"
+        ));
+    }
+    if !char_styles.resolves_relative_vanish() && super::chpx::has_relative_vanish(runs) {
+        out.push(
+            "hidden text marked relative to its style could not be resolved, because the \
+             paragraph styles or the style sheet could not be read; that text is shown"
+                .to_string(),
+        );
+    }
+    out
 }
 
 fn has_vba_project<R: Read + Seek>(cfb: &CfbReader<R>) -> bool {

@@ -394,10 +394,10 @@ pub fn extract_text_range_symbols(
 ///
 /// This is what applies the "accepted view" policy for DOC's deleted
 /// revision-mark text (the same policy already applied to
-/// DOCX's `w:del`): the excluded ranges are simply never read, rather than
-/// read and then filtered out of the decoded string, so a deleted range
-/// straddling a piece boundary or a multi-byte encoding still slices
-/// cleanly on a CP boundary.
+/// DOCX's `w:del`): the excluded ranges are cut out on CP boundaries, so a
+/// deleted range straddling a piece boundary or a multi-byte encoding still
+/// slices cleanly. Only the structural marks of an excluded range are kept
+/// (see [`is_structural_mark`]).
 pub fn extract_text_range_excluding_symbols(
     word_doc: &[u8],
     pieces: &[Piece],
@@ -422,12 +422,29 @@ pub fn extract_text_range_excluding_symbols(
         if cursor < ex_start {
             text.push_str(&extract(cursor, ex_start));
         }
+        let from = cursor.max(ex_start);
+        if ex_end > from {
+            text.extend(
+                extract(from, ex_end)
+                    .chars()
+                    .filter(|&c| is_structural_mark(c)),
+            );
+        }
         cursor = cursor.max(ex_end);
     }
     if cursor < range_end {
         text.push_str(&extract(cursor, range_end));
     }
     text
+}
+
+/// The marks [MS-DOC] §2.4.1 gives the structure of the text: paragraph
+/// (0x0D), cell or row (0x07), line break (0x0B) and page or section break
+/// (0x0C). Excluding hidden or deleted text keeps them: they separate the
+/// text on either side, and leaving one out glues a paragraph's last word to
+/// the next one's first, or one table cell to the next.
+pub(crate) fn is_structural_mark(c: char) -> bool {
+    matches!(c, '\r' | '\x07' | '\x0B' | '\x0C')
 }
 
 /// As [`extract_text_range_excluding_symbols`], with no run in a symbol font.

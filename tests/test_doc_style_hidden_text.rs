@@ -1,10 +1,10 @@
 //! Hidden text in a `.doc` resolved through the style sheet, not only through
 //! a run's own character properties.
 //!
-//! [MS-DOC] §2.4.6.1 builds a character's properties from its paragraph's
+//! [MS-DOC] §2.4.6.6 builds a character's properties from its paragraph's
 //! style (with that style's `istdBase` chain), then its character style
 //! (`sprmCIstd`), then its own CHPX. `sprmCFVanish` (0x083C, §2.6.1) takes a
-//! ToggleOperand (§2.9.339): `0x00` off, `0x01` on, `0x80` the style's value
+//! ToggleOperand (§2.9.327): `0x00` off, `0x01` on, `0x80` the style's value
 //! and `0x81` its opposite. A paragraph whose style hides it, and a run whose
 //! `0x81` flips a visible style to hidden, are hidden text and stay out unless
 //! the caller asks for hidden text.
@@ -28,14 +28,20 @@ fn para(text: &'static str) -> Para {
 }
 
 /// `Normal` (istd 0), a paragraph style that hides its text (istd 1), a
-/// paragraph style based on it that states nothing itself (istd 2), and a
-/// character style that hides its text (istd 3).
+/// paragraph style based on it that states nothing itself (istd 2), a
+/// character style that hides its text (istd 3), a character style that
+/// states nothing (istd 4), a character style whose `0x81` flips the value
+/// beneath it (istd 5), and a paragraph style with an operand no
+/// ToggleOperand has (istd 6).
 fn styles() -> Vec<Style<'static>> {
     vec![
         Style::new(0, "Normal"),
         Style::based_on("Hidden Text", 0).hidden(0x01),
         Style::based_on("Hidden Child", 1),
         Style::based_on("Hidden Run", 0).kind(2).hidden(0x01),
+        Style::based_on("Plain Run", 0).kind(2).font(0),
+        Style::based_on("Flip Run", 0).kind(2).hidden(0x81),
+        Style::based_on("Corrupt Hidden", 0).hidden(0x05),
     ]
 }
 
@@ -155,4 +161,170 @@ fn test_doc_runs_on_a_full_chpx_page_keep_their_own_vanish() {
         assert!(out.contains(text), "{name} hid runs whose own operand shows them: {out:?}");
         assert!(!out.contains("Secret"), "{name}: {out:?}");
     }
+}
+
+/// Open `paras` with the style sheet `stsh`, letting `patch` change the
+/// `WordDocument` stream before the file is built.
+fn open_patched(
+    paras: &[Para],
+    istds: &[u16],
+    stsh: &[u8],
+    tweaks: FibTweaks,
+    patch: impl FnOnce(&mut Vec<u8>),
+) -> Document {
+    let (mut word_doc, table) = build_streams_with_styles(paras, istds, stsh, tweaks);
+    patch(&mut word_doc);
+    Document::from_reader(
+        Cursor::new(common::build_doc_from_streams(&word_doc, &table)),
+        DocumentFormat::Doc,
+    )
+    .expect("synthetic .doc must parse")
+}
+
+fn warnings(doc: &Document) -> Vec<String> {
+    doc.to_ir().metadata.warnings
+}
+
+/// `0x80`/`0x81` are relative to the style's value ([MS-DOC] §2.9.327). When
+/// the paragraph styles cannot be read (no `PlcfBtePapx`), that value is not
+/// known: the run stays visible, as it did before styles were read, and the
+/// file says hidden text could not be resolved. Resolving against "shown"
+/// instead hid a run whose `0x81` shows it inside a hidden-styled paragraph.
+#[test]
+fn test_doc_relative_vanish_without_paragraph_styles_stays_visible_and_warns() {
+    let paras = [para("Shown flipped."), para("Styled paragraph")];
+    let tweaks = || FibTweaks {
+        chpx_runs: 15,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    // lcbPlcfBtePapx (FibRgFcLcb97 at 0x0106) = 0: no paragraph properties.
+    let no_papx = |wd: &mut Vec<u8>| wd[0x0106..0x010A].copy_from_slice(&0u32.to_le_bytes());
+    let doc = open_patched(&paras, &[1, 1], &style_sheet(&styles()), tweaks(), no_papx);
+    for (name, text) in outputs(&doc) {
+        assert!(text.contains("Shown flipped."), "{name} hid a run of unknown style: {text:?}");
+    }
+    assert!(warnings(&doc).iter().any(|w| w.contains("hidden text")), "{:?}", warnings(&doc));
+    // No style sheet at all: the same.
+    let doc = open_patched(&paras, &[1, 1], &[], tweaks(), |_| {});
+    for (name, text) in outputs(&doc) {
+        assert!(text.contains("Shown flipped."), "{name} hid a run of unknown style: {text:?}");
+    }
+    assert!(warnings(&doc).iter().any(|w| w.contains("hidden text")));
+}
+
+/// A hidden paragraph mark ([MS-DOC] §2.4.1: 0x0D ends a paragraph, 0x07 a
+/// cell) still separates the text on either side of it: leaving the mark out
+/// with the hidden text glued the last word of one paragraph to the first
+/// of the next, and one table cell to the next.
+#[test]
+fn test_doc_hidden_paragraph_and_cell_marks_still_separate_the_text() {
+    // Both paragraphs in the hidden style; the runs over their words carry
+    // 0x81 and show them, so only the marks are hidden.
+    let paras = [
+        para("Structure"),
+        Para {
+            text: "Cellone",
+            terminator: '\u{7}',
+            grpprl: Vec::new(),
+        },
+        para("Structural Formula"),
+    ];
+    let tweaks = FibTweaks {
+        chpx_runs: 9,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    let doc = open_patched(&paras, &[1, 0, 0], &style_sheet(&styles()), tweaks, |_| {});
+    let text = doc.plain_text();
+    assert!(text.contains("Structure") && text.contains("Structural Formula"), "{text:?}");
+    assert!(
+        !text.contains("StructureCellone"),
+        "a hidden paragraph mark glued words: {text:?}"
+    );
+    let cells = [
+        para("Shown"),
+        Para {
+            text: "Cell",
+            terminator: '\u{7}',
+            grpprl: Vec::new(),
+        },
+        para("Next"),
+    ];
+    // The cell's mark hidden through its paragraph's style; its word shown.
+    let tweaks = FibTweaks {
+        chpx_runs: 10,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    let doc = open_patched(&cells, &[0, 1, 0], &style_sheet(&styles()), tweaks, |_| {});
+    let text = doc.plain_text();
+    assert!(!text.contains("CellNext"), "a hidden cell mark glued two cells: {text:?}");
+}
+
+/// A character style that states nothing leaves the paragraph style's value
+/// beneath it, so a run's `0x81` in a hidden paragraph shows the run
+/// ([MS-DOC] §2.4.6.6 stacks the character style over the paragraph style).
+#[test]
+fn test_doc_vanish_0x81_under_a_silent_character_style_in_a_hidden_paragraph_shows() {
+    // sprmCIstd = 4 (Plain Run), then sprmCFVanish 0x81.
+    let grpprl = [0x30, 0x4A, 0x04, 0x00, 0x3C, 0x08, 0x81];
+    let paras = [para("Shown flipped."), para("Secret styled")];
+    for hidden in [false, true] {
+        for (name, text) in outputs(&open(&paras, &[1, 1], 15, &grpprl, hidden)) {
+            assert!(text.contains("Shown flipped."), "{name}: {text:?}");
+            assert_eq!(text.contains("Secret"), hidden, "{name}: {text:?}");
+        }
+    }
+}
+
+/// A character style's own `0x81` is relative to the paragraph style beneath
+/// it: it hides a run in a visible paragraph and shows one in a hidden one.
+#[test]
+fn test_doc_character_style_0x81_is_relative_to_the_paragraph_style() {
+    // sprmCIstd = 5 (Flip Run).
+    let grpprl = [0x30, 0x4A, 0x05, 0x00];
+    let paras = [para("Secret flipped"), para("Shown after.")];
+    assert_left_out_then_kept(&paras, &[0, 0], 15, &grpprl, "Secret");
+    let paras = [para("Shown flipped."), para("Secret styled")];
+    for (name, text) in outputs(&open(&paras, &[1, 1], 15, &grpprl, false)) {
+        assert!(text.contains("Shown flipped."), "{name}: {text:?}");
+        assert!(!text.contains("Secret"), "{name}: {text:?}");
+    }
+}
+
+/// `sprmCIstd` resets the run's character properties to its paragraph
+/// style's before the character style applies ([MS-DOC] §2.6.1), so a
+/// `sprmCFVanish` earlier in the same list no longer counts; `sprmCPlain`
+/// does the same without a character style.
+#[test]
+fn test_doc_vanish_before_a_style_reset_in_the_same_list_does_not_count() {
+    let paras = [para("Shown reset."), para("Shown after.")];
+    for grpprl in [
+        // sprmCFVanish 0x01, then sprmCIstd = 0.
+        vec![0x3C, 0x08, 0x01, 0x30, 0x4A, 0x00, 0x00],
+        // sprmCFVanish 0x01, then sprmCPlain.
+        vec![0x3C, 0x08, 0x01, 0x33, 0x2A, 0x00],
+    ] {
+        for (name, text) in outputs(&open(&paras, &[0, 0], 13, &grpprl, false)) {
+            assert!(text.contains("Shown reset."), "{name} {grpprl:02X?}: {text:?}");
+        }
+    }
+    // After the reset the operand counts again.
+    let grpprl = [0x30, 0x4A, 0x00, 0x00, 0x3C, 0x08, 0x01];
+    let paras = [para("Secret after reset"), para("Shown after.")];
+    assert_left_out_then_kept(&paras, &[0, 0], 18, &grpprl, "Secret");
+}
+
+/// A style's `sprmCFVanish` with an operand no ToggleOperand has ([MS-DOC]
+/// §2.9.327) is read as POI reads it, as "off": a corrupt operand never
+/// hides whole paragraphs, and the file says the style sheet is damaged.
+#[test]
+fn test_doc_style_with_a_corrupt_vanish_operand_shows_its_text_and_warns() {
+    let paras = [para("Shown styled."), para("Shown after.")];
+    let doc = open_patched(&paras, &[6, 0], &style_sheet(&styles()), FibTweaks::default(), |_| {});
+    for (name, text) in outputs(&doc) {
+        assert!(text.contains("Shown styled."), "{name}: {text:?}");
+    }
+    assert!(warnings(&doc).iter().any(|w| w.contains("hidden-text")), "{:?}", warnings(&doc));
 }
