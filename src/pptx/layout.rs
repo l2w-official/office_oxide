@@ -13,7 +13,9 @@
 //! ([`PptxDocument::master_static_text`]). Repeating it on every slide
 //! would multiply one footer by the slide count; leaving it out (the
 //! python-pptx default) loses text that is visibly on the slides and that
-//! Apache POI/Tika extract. Legacy `.ppt` decks get the same section.
+//! Apache POI/Tika extract. Legacy `.ppt` decks differ: there each slide
+//! that shows its master carries the master's static text itself, so the
+//! sections stay one per slide (see `ppt::PptDocument::master_text`).
 //!
 //! Placeholders are never static text: on a layout or master they hold
 //! PowerPoint's prompts ("Click to edit Master title style"), which no
@@ -25,8 +27,7 @@ use super::{PptxDocument, slide::extract_plain_text_from_body};
 
 /// Title of the trailing section that carries a deck's master and layout
 /// static text, once per document — on every surface (`plain_text`,
-/// `to_markdown`, the IR and everything rendered from it) and for both
-/// `.pptx` and `.ppt`.
+/// `to_markdown`, the IR and everything rendered from it) of a `.pptx`.
 pub const MASTER_TEXT_SECTION_TITLE: &str = "Slide Master";
 
 /// A slide layout (`ppt/slideLayouts/slideLayoutN.xml`).

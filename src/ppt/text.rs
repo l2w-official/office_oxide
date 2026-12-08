@@ -148,6 +148,8 @@ pub struct DeckText {
     pub slides: Vec<SlideText>,
     /// The static (non-placeholder) text of every master at least one
     /// slide shows, each distinct text once; see [`master_static_text`].
+    /// Each slide showing a master already carries its text in its own
+    /// runs; this is the deck-wide summary.
     pub master_text: Vec<TextRun>,
     /// What the reader left out to stay within its bounds (slide-list
     /// entries that name a slide already read, text past the document's
@@ -441,8 +443,11 @@ fn extract_slides_via_persist(
     let mut slides = Vec::new();
     // Per slide: its `SlideId` and `SlideAtom.notesIdRef`, to attach notes.
     let mut slide_links: Vec<(u32, Option<u32>)> = Vec::new();
-    // Per slide: its `(masterIdRef, fMasterObjects)`.
-    let mut master_refs: Vec<(u32, bool)> = Vec::new();
+    // The static text of each master a slide shows, by `masterId`, read
+    // once however many slides show it; and every distinct such text, once,
+    // in first-use order (`DeckText::master_text`).
+    let mut master_runs: HashMap<u32, Vec<TextRun>> = HashMap::new();
+    let mut master_text: Vec<TextRun> = Vec::new();
     let master_persist_ids = master_persist_ids(&doc_children);
     // A slide is read once, however many list entries name it. Entries carry
     // distinct persist ids, but the persist directory can map any number of
@@ -513,6 +518,43 @@ fn extract_slides_via_persist(
                 ..Default::default()
             });
         }
+        // The static text of the master the slide shows is drawn on it
+        // ([MS-PPT] `SlideAtom.slideFlags.fMasterObjects`): it is part of
+        // this slide, after the slide's own text, never a slide of its own.
+        if let Some((master_id, true)) = links.master {
+            let runs = match master_runs.get(&master_id) {
+                Some(runs) => {
+                    // A copy for another slide is charged like any copy.
+                    if !text_budget.charge(runs.iter().map(|r| r.text.len()).sum()) {
+                        slides_cut_by_budget = true;
+                        break;
+                    }
+                    runs.clone()
+                },
+                None => {
+                    let runs = master_static_text(
+                        stream,
+                        dir,
+                        &master_persist_ids,
+                        master_id,
+                        &hyperlinks,
+                        &ole_objects,
+                        text_budget,
+                    );
+                    master_runs.insert(master_id, runs.clone());
+                    for run in &runs {
+                        if !master_text
+                            .iter()
+                            .any(|r: &TextRun| r.text.trim() == run.text.trim())
+                        {
+                            master_text.push(run.clone());
+                        }
+                    }
+                    runs
+                },
+            };
+            slide.text_runs.extend(runs);
+        }
         // The slides read so far stay; the one that does not fit, and the
         // rest, are left out.
         if text_budget.exhausted() {
@@ -521,7 +563,6 @@ fn extract_slides_via_persist(
         }
         slides.push(slide);
         slide_links.push((entry.slide_id, links.notes_id_ref));
-        master_refs.extend(links.master);
     }
 
     // Speaker notes: the `NotesListWithTextContainer` lists every notes
@@ -573,24 +614,21 @@ fn extract_slides_via_persist(
         }
     }
 
-    let mut master_text = master_static_text(
-        stream,
-        dir,
-        &master_persist_ids,
-        master_refs.iter().copied(),
-        &hyperlinks,
-        &ole_objects,
-        text_budget,
-    );
     // The notes/handout header and footer print on every notes page and
-    // handout through the Notes and Handout Masters when shown. They are
-    // never slide text; they belong with the other master-level text, once.
+    // handout through the Notes and Handout Masters when shown ([MS-PPT]
+    // `NotesHeadersFootersContainer`). They are never slide text and never a
+    // slide of their own: they go with each slide's notes page.
     if let Some(hf) = find_child(&doc_children, RT_HEADER_FOOTER, HF_INSTANCE_NOTES) {
-        for text in shown_header_footer_texts(&hf, true) {
-            if !master_text.iter().any(|r| r.text == text) {
-                master_text.push(TextRun {
-                    text_type: TextType::Other,
-                    text,
+        let texts = shown_header_footer_texts(&hf, true);
+        'slides: for slide in &mut slides {
+            for text in &texts {
+                if !text_budget.charge(text.len()) {
+                    slides_cut_by_budget = true;
+                    break 'slides;
+                }
+                slide.text_runs.push(TextRun {
+                    text_type: TextType::Notes,
+                    text: text.clone(),
                     ..Default::default()
                 });
             }
@@ -685,15 +723,14 @@ fn resolve_master(
 /// its main master); real decks need one hop.
 const MAX_MASTER_CHAIN: usize = 8;
 
-/// The static text of every master a slide shows, in first-use order,
-/// each distinct text once.
+/// The static text of the master `first` (a slide's `SlideAtom.masterIdRef`)
+/// and of the main master a title master follows, each distinct text once.
 ///
-/// `slide_masters` yields each slide's `(SlideAtom.masterIdRef,
-/// fMasterObjects)`. A slide shows its master's shapes only when
-/// `fMasterObjects` is set ([MS-PPT] `SlideAtom.slideFlags`, bit 0: "the
-/// slide follows the master objects"); a master none of the slides shows
-/// contributes nothing. A title master is itself a `SlideContainer` with a
-/// `SlideAtom` naming its main master, followed the same way.
+/// A slide shows its master's shapes only when `fMasterObjects` is set
+/// ([MS-PPT] `SlideAtom.slideFlags`, bit 0: "the slide follows the master
+/// objects"); the caller asks only for those. A title master is itself a
+/// `SlideContainer` with a `SlideAtom` naming its main master, followed the
+/// same way.
 ///
 /// Only shapes that are not placeholders count — see
 /// [`collect_master_static_runs`]. Placeholder text on a master is
@@ -703,32 +740,30 @@ fn master_static_text(
     stream: &[u8],
     dir: &PersistDirectory,
     master_persist_ids: &HashMap<u32, u32>,
-    slide_masters: impl Iterator<Item = (u32, bool)>,
+    first: u32,
     hyperlinks: &HashMap<u32, String>,
     ole_objects: &HashMap<u32, OleObjectInfo>,
     budget: &mut crate::limits::TextBudget,
 ) -> Vec<TextRun> {
     let mut visited = std::collections::HashSet::new();
     let mut runs = Vec::new();
-    for (first, follows) in slide_masters {
-        let mut next = follows.then_some(first);
-        for _ in 0..MAX_MASTER_CHAIN {
-            let Some(master_id) = next.take() else { break };
-            if master_id == 0 || !visited.insert(master_id) {
-                break;
-            }
-            let children = match resolve_master(stream, dir, master_persist_ids, master_id) {
-                Some(MasterContainer::Main(c)) => c,
-                Some(MasterContainer::Title(c)) => {
-                    // A title master: its own shapes, then its main master's
-                    // when it follows that master's objects.
-                    next = slide_master_ref(&c).and_then(|(id, follows)| follows.then_some(id));
-                    c
-                },
-                None => break,
-            };
-            collect_master_static_runs(&children, 0, hyperlinks, ole_objects, &mut runs, budget);
+    let mut next = Some(first);
+    for _ in 0..MAX_MASTER_CHAIN {
+        let Some(master_id) = next.take() else { break };
+        if master_id == 0 || !visited.insert(master_id) {
+            break;
         }
+        let children = match resolve_master(stream, dir, master_persist_ids, master_id) {
+            Some(MasterContainer::Main(c)) => c,
+            Some(MasterContainer::Title(c)) => {
+                // A title master: its own shapes, then its main master's
+                // when it follows that master's objects.
+                next = slide_master_ref(&c).and_then(|(id, follows)| follows.then_some(id));
+                c
+            },
+            None => break,
+        };
+        collect_master_static_runs(&children, 0, hyperlinks, ole_objects, &mut runs, budget);
     }
     let mut seen = std::collections::HashSet::new();
     runs.retain(|r| seen.insert(r.text.trim().to_string()));
@@ -1152,7 +1187,12 @@ fn resolve_slide(
     if let Some(offset) = dir.resolve(persist_id_ref).filter(|&o| claims.claim(o)) {
         if let Some(children) = bounded_container_children(stream, offset, RT_SLIDE) {
             master = slide_master_ref(&children);
-            headers_footers = find_child(&children, RT_HEADER_FOOTER, HF_INSTANCE_SLIDES)
+            // [MS-PPT] `SlideContainer.perSlideHFContainer` is a
+            // `PerSlideHeadersFootersContainer` (`recInstance` 0x000). The
+            // deck's instance (0x003) is accepted too: earlier releases
+            // looked for it here, and it can only mean the same thing.
+            headers_footers = find_child(&children, RT_HEADER_FOOTER, HF_INSTANCE_PER_SLIDE)
+                .or_else(|| find_child(&children, RT_HEADER_FOOTER, HF_INSTANCE_SLIDES))
                 .map(|hf| shown_slide_header_footer_texts(&hf));
             notes_id_ref = RecordIter::new(&children)
                 .filter_map(Result::ok)

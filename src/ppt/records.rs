@@ -67,6 +67,11 @@ pub const RT_HEADER_FOOTER_ATOM: u16 = 0x0FDA;
 /// settings ([MS-PPT] `SlideHeadersFootersContainer`: MUST be 0x003); the
 /// notes/handouts one is 0x004 and never applies to slides.
 pub const HF_INSTANCE_SLIDES: u16 = 0x003;
+/// `HeadersFootersContainer.recInstance` of a slide's own header/footer
+/// settings ([MS-PPT] `PerSlideHeadersFootersContainer`, the
+/// `SlideContainer.perSlideHFContainer`: MUST be 0x000), which replace the
+/// deck's for that slide.
+pub const HF_INSTANCE_PER_SLIDE: u16 = 0x000;
 /// `HeadersFootersContainer.recInstance` of the notes pages' and handouts'
 /// header/footer settings ([MS-PPT] `NotesHeadersFootersContainer`: MUST be
 /// 0x004), shown through the Notes and Handout Masters.

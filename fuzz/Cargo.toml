@@ -103,3 +103,10 @@ path = "fuzz_targets/fuzz_doc_header_fonts.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_ppt_master_text"
+path = "fuzz_targets/fuzz_ppt_master_text.rs"
+test = false
+doc = false
+bench = false

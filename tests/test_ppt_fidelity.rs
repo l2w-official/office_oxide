@@ -177,12 +177,11 @@ fn test_hidden_footer_is_not_injected() {
 
 /// The notes/handout header and footer print on every notes page and
 /// handout through the Notes/Handout Master when their show flags are set
-/// (POI's extractor emits them with the notes). They are never slide text,
-/// but dropping them left text the file visibly carries ("DRAFT", a
-/// division name) nowhere at all. They come out once per deck, with the
-/// other master-level text; an unshown one stays out.
+/// ([MS-PPT] `NotesHeadersFootersContainer`; POI's extractor emits them with
+/// the notes). They are never slide text, and never a slide of their own:
+/// they go with each slide's notes page. An unshown one stays out.
 #[test]
-fn test_shown_notes_and_handout_header_footer_appear_once_in_the_master_section() {
+fn test_shown_notes_and_handout_header_footer_go_with_each_notes_page() {
     let mut doc_children =
         headers_footers(4, HF_HAS_HEADER | HF_HAS_FOOTER, &[(1, "DRAFT"), (2, "Notes footer")]);
     // A slide footer string whose show flag is off stays hidden.
@@ -194,15 +193,14 @@ fn test_shown_notes_and_handout_header_footer_appear_once_in_the_master_section(
     };
     let doc = open(deck.build()).unwrap();
     let ir = doc.to_ir();
-    for section in &ir.sections[..2] {
+    assert_eq!(ir.sections.len(), 2, "notes furniture is not a slide");
+    for (i, section) in ir.sections.iter().enumerate() {
         let t = texts(&section.elements);
         assert!(!t.iter().any(|t| t.contains("DRAFT")), "{t:?}");
+        assert_eq!(notes_text(&ir, i), ["DRAFT", "Notes footer"]);
     }
-    let last = ir.sections.last().unwrap();
-    assert_eq!(last.title.as_deref(), Some("Slide Master"));
-    assert_eq!(texts(&last.elements), ["DRAFT", "Notes footer"]);
     for text in [doc.plain_text(), doc.to_markdown(), doc.to_html()] {
-        assert_eq!(text.matches("DRAFT").count(), 1, "{text}");
+        assert!(!text.contains("Slide Master"), "{text}");
         assert!(!text.contains("Unshown footer"), "{text}");
     }
 
@@ -213,7 +211,33 @@ fn test_shown_notes_and_handout_header_footer_appear_once_in_the_master_section(
         ..Default::default()
     };
     let doc = open(hidden.build()).unwrap();
-    assert!(!doc.plain_text().contains("DRAFT"));
+    assert!(!doc.to_html().contains("DRAFT"));
+}
+
+/// A slide's own header/footer settings are a `PerSlideHeadersFootersContainer`
+/// in its `SlideContainer` ([MS-PPT] `SlideContainer.perSlideHFContainer`,
+/// whose `rh.recInstance` MUST be 0x000) and replace the deck's. Only the
+/// deck's instance (0x003) was looked for inside a slide, so a slide's own
+/// footer and date were lost and the deck's footer shown in their place.
+#[test]
+fn test_per_slide_header_footer_container_replaces_the_decks() {
+    let mut own = slide("Slide two");
+    own.shapes.extend(headers_footers(
+        0,
+        HF_HAS_FOOTER | HF_HAS_DATE | HF_HAS_USER_DATE,
+        &[(0, "Custom date"), (2, "Per-slide footer")],
+    ));
+    let deck = PptBuilder {
+        slides: vec![slide("Slide one"), own],
+        doc_children: headers_footers(3, HF_HAS_FOOTER, &[(2, "Deck footer")]),
+        ..Default::default()
+    };
+    let ir = open(deck.build()).unwrap().to_ir();
+    assert_eq!(texts(&ir.sections[0].elements), ["Slide one", "Deck footer"]);
+    let two = texts(&ir.sections[1].elements);
+    assert!(two.contains(&"Per-slide footer".to_string()), "{two:?}");
+    assert!(two.contains(&"Custom date".to_string()), "{two:?}");
+    assert!(!two.contains(&"Deck footer".to_string()), "{two:?}");
 }
 
 fn spans(elements: &[Element]) -> Vec<office_oxide::ir::TextSpan> {
@@ -421,24 +445,25 @@ fn surfaces(doc: &Document) -> [(&'static str, String); 5] {
 
 /// Static text on a slide master is drawn on every slide that shows the
 /// master's objects ([MS-PPT] `SlideAtom.slideFlags.fMasterObjects`), and
-/// reference extractors include it. It is surfaced once per deck, in a
-/// trailing "Slide Master" section, never once per slide; the master's
-/// placeholder prompts ("Click to edit…", in any language) never are.
+/// reference extractors include it with those slides. It is part of each
+/// such slide, never a slide of its own: the deck's slide count and order
+/// are its slide list's. The master's placeholder prompts ("Click to
+/// edit…", in any language) never come out.
 #[test]
-fn test_ppt_master_static_text_appears_once_and_prompts_never() {
+fn test_ppt_master_static_text_is_on_each_slide_that_shows_it_not_an_extra_slide() {
     let deck = master_deck(vec![on_master("Slide one", true), on_master("Slide two", true)]);
     let doc = open(deck.build()).unwrap();
     for (name, text) in surfaces(&doc) {
-        assert_eq!(text.matches(MASTER_STATIC).count(), 1, "{name}: {text}");
+        assert_eq!(text.matches(MASTER_STATIC).count(), 2, "{name}: {text}");
+        assert!(!text.contains("Slide Master"), "{name}: {text}");
         assert!(!text.contains(MASTER_PROMPT), "{name}: {text}");
         assert!(!text.contains(MASTER_BODY_PROMPT), "{name}: {text}");
         assert!(text.contains("Slide one") && text.contains("Slide two"), "{name}: {text}");
     }
     let ir = doc.to_ir();
-    assert_eq!(ir.sections.len(), 3, "two slides plus the master section");
-    let last = ir.sections.last().unwrap();
-    assert_eq!(last.title.as_deref(), Some("Slide Master"));
-    assert_eq!(texts(&last.elements), [MASTER_STATIC]);
+    assert_eq!(ir.sections.len(), 2, "two slides and no master section");
+    assert_eq!(texts(&ir.sections[0].elements), ["Slide one", MASTER_STATIC]);
+    assert_eq!(texts(&ir.sections[1].elements), ["Slide two", MASTER_STATIC]);
 }
 
 /// A master whose objects every slide hides contributes nothing.
@@ -453,19 +478,22 @@ fn test_ppt_master_text_is_absent_when_every_slide_hides_master_objects() {
     assert_eq!(doc.to_ir().sections.len(), 2);
 }
 
-/// One slide showing the master is enough.
+/// Only the slide that shows the master's objects carries its text.
 #[test]
-fn test_ppt_master_text_is_kept_when_one_slide_shows_master_objects() {
+fn test_ppt_master_text_is_only_on_the_slides_that_show_master_objects() {
     let deck = master_deck(vec![on_master("Slide one", false), on_master("Slide two", true)]);
     let doc = open(deck.build()).unwrap();
     for (name, text) in surfaces(&doc) {
         assert_eq!(text.matches(MASTER_STATIC).count(), 1, "{name}: {text}");
     }
+    let ir = doc.to_ir();
+    assert_eq!(texts(&ir.sections[0].elements), ["Slide one"]);
+    assert_eq!(texts(&ir.sections[1].elements), ["Slide two", MASTER_STATIC]);
 }
 
 /// A deck whose only text is on the master: the slides have no text of
-/// their own. The master text must still come out, and the slides keep
-/// their places.
+/// their own. The master text still comes out, on the slides, and the
+/// slides keep their places.
 #[test]
 fn test_ppt_master_text_survives_a_deck_whose_slides_have_no_text() {
     let blank = |follow| PptSlide {
@@ -476,10 +504,14 @@ fn test_ppt_master_text_survives_a_deck_whose_slides_have_no_text() {
     let deck = master_deck(vec![blank(true), blank(true)]);
     let doc = open(deck.build()).unwrap();
     for (name, text) in surfaces(&doc) {
-        assert_eq!(text.matches(MASTER_STATIC).count(), 1, "{name}: {text}");
+        assert_eq!(text.matches(MASTER_STATIC).count(), 2, "{name}: {text}");
         assert!(!text.contains(MASTER_PROMPT), "{name}: {text}");
     }
-    assert_eq!(doc.to_ir().sections.len(), 3);
+    let ir = doc.to_ir();
+    assert_eq!(ir.sections.len(), 2);
+    for section in &ir.sections {
+        assert_eq!(texts(&section.elements), [MASTER_STATIC]);
+    }
 }
 
 /// `TxMasterStyleAtom` ([MS-PPT]) record type.
