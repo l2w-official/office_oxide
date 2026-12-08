@@ -14,15 +14,19 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
         .and_then(slide_page_setup);
 
     let mut sections = Vec::new();
-    // The layout and master copies each slide carries: the ones plain text
-    // and markdown keep under the text budget.
+    // The slides, and the layout and master copies on each, that plain text
+    // and markdown keep under the text budget: the IR keeps the same, and
+    // ends where they end. The copies kept are charged first to the one
+    // budget every copy in the IR is charged to, so the notes and comment
+    // copies below share what they leave.
     let static_copies = doc.static_copy_plan();
+    crate::limits::charge_copied_text(static_copies.copied_chars());
     // Converted notes, by the shared body they came from; their per-slide
     // copies are charged to the copied-text budget.
     let mut notes_cache: std::collections::HashMap<usize, (Vec<Element>, usize)> =
         std::collections::HashMap::new();
 
-    for (slide_index, slide) in doc.slides.iter().enumerate() {
+    for (slide_index, slide) in doc.slides.iter().enumerate().take(static_copies.slides()) {
         let pictures = doc
             .lazy_pictures
             .then(|| doc.slide_pictures.get(slide_index))
@@ -84,10 +88,10 @@ pub(crate) fn pptx_to_ir(doc: &crate::pptx::PptxDocument) -> DocumentIR {
         // §19.3.1.38 `showMasterSp`), after its own
         // shapes and through the same conversion, so the direct markdown
         // renderer and this one agree (see `pptx::layout`). The copies kept
-        // are the ones plain text and markdown keep: the text budget has
-        // charged each at the size of its converted form, as shared notes
-        // are charged here, and left off this slide alone one that did not
-        // fit (`PptxDocument::static_copy_plan`).
+        // are the ones plain text and markdown keep: the plan has charged
+        // each at the size of its converted form, as shared notes are
+        // charged here, after every slide's own text, and left off this
+        // slide alone one that did not fit (`PptxDocument::static_copy_plan`).
         for (copy, (body, _)) in doc.slide_static_bodies(slide_index).into_iter().enumerate() {
             if static_copies.keeps(slide_index, copy) {
                 convert_text_body(body, &mut elements);

@@ -11,7 +11,12 @@
 //! so HTML) carry it in that slide, after the slide's own text, each
 //! distinct text once per slide ([`PptxDocument::static_text_for_slide`]).
 //! The deck keeps exactly one section per slide, so section `n` is slide
-//! `n`. Leaving the text out (the python-pptx default) loses text that is
+//! `n`. Under the text budget ([`crate::limits::set_max_text_chars`]) every
+//! slide's own text is charged before any copy, so a copy never costs a
+//! slide its own text: a copy that does not fit what the slides leave is
+//! left off its slide alone, and the slides past the first whose own text
+//! does not fit are cut. Every rendering keeps the same slides and copies;
+//! Markdown, being longer, may cut more. Leaving the text out (the python-pptx default) loses text that is
 //! visibly on the slides and that Apache POI/Tika extract.
 //! [`PptxDocument::master_static_text`] is the deck-wide summary: each
 //! distinct text once.
