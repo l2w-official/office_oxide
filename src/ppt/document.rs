@@ -22,7 +22,9 @@ pub struct PptDocument {
     /// Master title style") never do. Each slide that shows a master already
     /// carries that master's text in its own `text_runs`, after its own
     /// text, and every renderer emits it there; this list is the deck-wide
-    /// summary of it, never a slide of its own.
+    /// summary of it, never a slide of its own. The notes pages' header and
+    /// footer are not in it: each notes page that shows its Notes Master
+    /// carries them, as notes runs after the notes' own text.
     pub master_text: Vec<TextRun>,
     /// The `Pictures` stream, decoded into `images` on first request —
     /// see `DocDocument::data_stream` for why.
@@ -189,8 +191,10 @@ impl PptDocument {
             if i > 0 {
                 out.push('\n');
             }
+            // The presenter's notes stay out; the notes page's printed
+            // header and footer do not.
             for run in &slide.text_runs {
-                if run.text_type != TextType::Notes {
+                if run.text_type != TextType::Notes || run.is_notes_page_furniture() {
                     // A text atom keeps `\r` between its paragraphs and
                     // `\x0B` for a soft return; both are line ends here,
                     // not characters to hand to the caller.
@@ -218,9 +222,9 @@ impl PptDocument {
                         out.push_str(&markdown_run_text(&run.text));
                         out.push_str("\n\n");
                     },
-                    TextType::Notes => {
-                        // Skip notes in main content.
-                    },
+                    // The presenter's notes stay out of the main content; the
+                    // notes page's printed header and footer do not.
+                    TextType::Notes if !run.is_notes_page_furniture() => {},
                     _ => {
                         out.push_str(&markdown_run_text(&run.text));
                         out.push_str("\n\n");

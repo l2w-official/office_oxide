@@ -175,43 +175,70 @@ fn test_hidden_footer_is_not_injected() {
     assert_eq!(texts(&ir.sections[0].elements), ["Only slide"]);
 }
 
-/// The notes/handout header and footer print on every notes page and
-/// handout through the Notes/Handout Master when their show flags are set
-/// ([MS-PPT] `NotesHeadersFootersContainer`; POI's extractor emits them with
-/// the notes). They are never slide text, and never a slide of their own:
-/// they go with each slide's notes page. An unshown one stays out.
+/// The notes/handout header and footer print on every notes page through
+/// the Notes Master when their show flags are set ([MS-PPT]
+/// `NotesHeadersFootersContainer`; POI's extractor emits them with the
+/// notes). They are never slide text and never a slide of their own: they
+/// go with each notes page that shows its master's objects ([MS-PPT]
+/// `NotesAtom.slideFlags.fMasterObjects`), and a slide without a notes page
+/// has none. Every text surface keeps them, as each kept them once in the
+/// deck's trailing master section; the notes' own text stays presenter-only.
+/// An unshown one stays out.
 #[test]
-fn test_shown_notes_and_handout_header_footer_go_with_each_notes_page() {
+fn test_shown_notes_header_footer_go_with_each_notes_page() {
     let mut doc_children =
         headers_footers(4, HF_HAS_HEADER | HF_HAS_FOOTER, &[(1, "DRAFT"), (2, "Notes footer")]);
     // A slide footer string whose show flag is off stays hidden.
     doc_children.extend(headers_footers(3, 0, &[(2, "Unshown footer")]));
+    let with_notes = |text: &str, notes: &str| PptSlide {
+        notes: Some(notes.into()),
+        link_notes_from_slide: true,
+        ..slide(text)
+    };
     let deck = PptBuilder {
-        slides: vec![slide("Slide one"), slide("Slide two")],
+        slides: vec![
+            with_notes("Slide one", "Presenter note."),
+            slide("Slide two"),
+            PptSlide {
+                notes_hide_master_objects: true,
+                ..with_notes("Slide three", "Bare note.")
+            },
+        ],
         doc_children,
         ..Default::default()
     };
     let doc = open(deck.build()).unwrap();
     let ir = doc.to_ir();
-    assert_eq!(ir.sections.len(), 2, "notes furniture is not a slide");
-    for (i, section) in ir.sections.iter().enumerate() {
+    assert_eq!(ir.sections.len(), 3, "notes furniture is not a slide");
+    for section in &ir.sections {
         let t = texts(&section.elements);
         assert!(!t.iter().any(|t| t.contains("DRAFT")), "{t:?}");
-        assert_eq!(notes_text(&ir, i), ["DRAFT", "Notes footer"]);
     }
+    assert_eq!(notes_text(&ir, 0), ["Presenter note.", "DRAFT", "Notes footer"]);
+    assert!(ir.sections[1].speaker_notes.is_none(), "no notes page, no furniture");
+    assert_eq!(notes_text(&ir, 2), ["Bare note."], "its notes page hides the master");
     for text in [doc.plain_text(), doc.to_markdown(), doc.to_html()] {
+        assert_eq!(text.matches("DRAFT").count(), 1, "{text}");
+        assert_eq!(text.matches("Notes footer").count(), 1, "{text}");
         assert!(!text.contains("Slide Master"), "{text}");
         assert!(!text.contains("Unshown footer"), "{text}");
+    }
+    for text in [doc.plain_text(), doc.to_markdown()] {
+        assert!(!text.contains("Presenter note."), "notes stay presenter-only: {text}");
+        let (draft, two) = (text.find("DRAFT").unwrap(), text.find("Slide two").unwrap());
+        assert!(draft < two, "with slide one's notes page: {text}");
     }
 
     // Flags off: the strings are stored but never shown.
     let hidden = PptBuilder {
-        slides: vec![slide("Slide one")],
+        slides: vec![with_notes("Slide one", "Presenter note.")],
         doc_children: headers_footers(4, 0, &[(1, "DRAFT")]),
         ..Default::default()
     };
     let doc = open(hidden.build()).unwrap();
-    assert!(!doc.to_html().contains("DRAFT"));
+    for text in [doc.plain_text(), doc.to_markdown(), doc.to_html()] {
+        assert!(!text.contains("DRAFT"), "{text}");
+    }
 }
 
 /// A slide's own header/footer settings are a `PerSlideHeadersFootersContainer`

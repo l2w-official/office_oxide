@@ -132,6 +132,10 @@ pub struct PptSlide {
     /// `SlideAtom.slideFlags.fMasterObjects`: the slide shows its
     /// master's shapes.
     pub follow_master_objects: bool,
+    /// Clear the notes page's `NotesAtom.slideFlags.fMasterObjects`, so it
+    /// does not show its notes master's shapes (set by default, as
+    /// PowerPoint writes it).
+    pub notes_hide_master_objects: bool,
 }
 
 /// A deck to write.
@@ -261,7 +265,8 @@ impl PptBuilder {
             if let (Some((npid, _)), Some(text)) = (notes_ids[i], &s.notes) {
                 // NotesAtom ([MS-PPT]): slideIdRef, slideFlags, unused.
                 let mut na = sid.to_le_bytes().to_vec();
-                na.extend_from_slice(&[0u8; 4]);
+                // slideFlags: fMasterObjects is bit 0 ([MS-PPT] SlideFlags).
+                na.extend_from_slice(&[u8::from(!s.notes_hide_master_objects), 0, 0, 0]);
                 let mut nc = atom(RT_NOTES_ATOM, 1, &na);
                 nc.extend(text_shape(2, text, &[])); // Tx_TYPE_NOTES
                 offsets.push((npid, stream.len() as u32));
