@@ -93,13 +93,25 @@ pub(crate) fn has_relative_vanish(runs: &[FkpRun], pieces: &[Piece]) -> bool {
     })
 }
 
-/// How many runs and piece modifiers carry a `sprmCFVanish` operand that is
-/// not a ToggleOperand ([MS-DOC] §2.9.327), which states nothing and is
-/// ignored.
-pub(crate) fn count_ignored_vanish(runs: &[FkpRun], pieces: &[Piece]) -> usize {
-    character_grpprls(runs, pieces)
+/// How many runs, and how many distinct piece modifiers, carry a
+/// `sprmCFVanish` operand that is not a ToggleOperand ([MS-DOC] §2.9.327),
+/// which states nothing and is ignored.
+///
+/// Many pieces can name one modifier (a `Prm1` indexes one `Prc` of the
+/// CLX's `RgPrc`, §2.9.177), and each piece holds its own copy of it, so a
+/// modifier is counted once by what it states, however many pieces name it.
+pub(crate) fn count_ignored_vanish(runs: &[FkpRun], pieces: &[Piece]) -> (usize, usize) {
+    let runs = runs
+        .iter()
+        .filter(|r| super::sprm::has_ignored_vanish(&r.grpprl))
+        .count();
+    let modifiers: std::collections::HashSet<&[u8]> = pieces
+        .iter()
+        .filter(|p| !p.prm_grpprl.is_empty() && p.cp_end > p.cp_start)
+        .map(|p| p.prm_grpprl.as_slice())
         .filter(|grpprl| super::sprm::has_ignored_vanish(grpprl))
-        .count()
+        .collect();
+    (runs, modifiers.len())
 }
 
 /// A run's hidden-text flag from its own operand and the style value beneath

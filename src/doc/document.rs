@@ -1299,12 +1299,20 @@ fn hidden_text_warnings(
              the style they are based on"
         ));
     }
-    let corrupt_runs = super::chpx::count_ignored_vanish(runs, pieces);
-    if corrupt_runs > 0 {
+    let (corrupt_runs, corrupt_modifiers) = super::chpx::count_ignored_vanish(runs, pieces);
+    let carriers: Vec<String> = [
+        (corrupt_runs, "character run(s)"),
+        (corrupt_modifiers, "piece modifier(s)"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if !carriers.is_empty() {
         out.push(format!(
-            "{corrupt_runs} character run(s) or piece modifier(s) state a hidden-text operand \
-             (sprmCFVanish) that is not a valid ToggleOperand; it is ignored, and their text \
-             takes the hidden-text value of its style"
+            "{} state a hidden-text operand (sprmCFVanish) that is not a valid ToggleOperand; \
+             it is ignored, and their text takes the hidden-text value of its style",
+            carriers.join(" and ")
         ));
     }
     if super::chpx::relative_vanish_unresolved(runs, pieces, char_styles) {
