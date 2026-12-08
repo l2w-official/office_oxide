@@ -799,7 +799,22 @@ pub(crate) fn charge_copied_text(chars: usize) -> bool {
 pub(crate) fn copied_text_notice() -> Option<String> {
     COPIED_TEXT.with(|b| {
         let budget = b.get()?;
-        budget.exhausted().then(|| budget.notice())
+        budget.cut().then(|| budget.notice())
+    })
+}
+
+/// As [`charge_copied_text`], but a copy that does not fit is left out
+/// without spending the rest of the budget (see [`TextBudget::charge_if_fits`]):
+/// for copies the caller can leave out one at a time, so one oversized copy
+/// does not cost every later one.
+pub(crate) fn charge_copied_text_if_fits(chars: usize) -> bool {
+    COPIED_TEXT.with(|b| match b.get() {
+        Some(mut budget) => {
+            let ok = budget.charge_if_fits(chars);
+            b.set(Some(budget));
+            ok
+        },
+        None => chars <= max_text_chars(),
     })
 }
 
@@ -917,6 +932,9 @@ pub(crate) struct TextBudget {
     total: usize,
     remaining: usize,
     exhausted: bool,
+    /// A copy was left out by [`Self::charge_if_fits`] without spending the
+    /// rest of the budget.
+    refused: bool,
 }
 
 impl TextBudget {
@@ -930,6 +948,7 @@ impl TextBudget {
             total,
             remaining: total,
             exhausted: false,
+            refused: false,
         }
     }
 
@@ -955,6 +974,26 @@ impl TextBudget {
     /// Whether `chars` would be paid for now, charging nothing.
     pub(crate) fn fits(&self, chars: usize) -> bool {
         !self.exhausted && chars <= self.remaining
+    }
+
+    /// Charge `chars` only when they fit. A copy that does not fit is left
+    /// out alone: unlike [`Self::charge`], the refusal spends nothing, so a
+    /// later, smaller text can still be paid for. Either way the output is
+    /// then cut (see [`Self::cut`]).
+    pub(crate) fn charge_if_fits(&mut self, chars: usize) -> bool {
+        if self.fits(chars) {
+            self.remaining -= chars;
+            true
+        } else {
+            self.refused = true;
+            false
+        }
+    }
+
+    /// Whether anything was left out: the budget ran out, or a copy that did
+    /// not fit was refused.
+    pub(crate) fn cut(&self) -> bool {
+        self.exhausted || self.refused
     }
 
     /// Take up to `want` characters from what is left: all of them while the
@@ -1202,6 +1241,20 @@ mod tests {
         assert!(b.exhausted());
         assert!(!b.charge(0), "spent stays spent");
         assert!(b.notice().contains("10 character budget"));
+    }
+
+    /// A refused copy spends nothing: a later one that fits is still paid
+    /// for, and the budget reports the cut.
+    #[test]
+    fn test_charge_if_fits_refuses_a_copy_without_spending_the_rest() {
+        let mut b = TextBudget::with_limit(10);
+        assert!(b.charge_if_fits(4));
+        assert!(!b.cut());
+        assert!(!b.charge_if_fits(7));
+        assert!(b.cut() && !b.exhausted());
+        assert!(b.charge_if_fits(6));
+        assert!(!b.charge_if_fits(1));
+        assert!(b.charge(0));
     }
 
     #[test]
