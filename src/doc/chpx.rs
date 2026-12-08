@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use super::piece_table::Piece;
+use super::piece_table::{ExcludedRange, Piece};
 use super::sprm::{ChpProps, extract_chp_props, toggle};
 use super::styles::{StyleDef, style_vanish};
 
@@ -241,19 +241,47 @@ pub(crate) fn resolve_excluded_cp_ranges_from_runs(
     pieces: &[Piece],
     text_len: u32,
     styles: CharStyles,
-) -> Vec<(u32, u32)> {
+) -> Vec<ExcludedRange> {
     // Through `resolve_chp_cp_runs`, so a piece modifier that deletes or
     // hides a piece's text counts as well as the run's own CHPX, and a style
     // that hides it as well.
-    let mut deleted: Vec<(u32, u32)> = resolve_chp_cp_runs(runs, pieces, styles)
+    let mut excluded: Vec<ExcludedRange> = resolve_chp_cp_runs(runs, pieces, styles)
         .into_iter()
         .filter(|(_, _, props)| props.is_excluded())
-        .map(|(a, b, _)| (a.min(text_len), b.min(text_len)))
-        .filter(|(a, b)| b > a)
+        .map(|(a, b, props)| ExcludedRange {
+            start: a.min(text_len),
+            end: b.min(text_len),
+            keep_marks: !props.is_excluded_as_deleted(),
+        })
+        .filter(|r| r.end > r.start)
         .collect();
 
-    deleted.sort_unstable_by_key(|&(s, _)| s);
-    merge_ranges(deleted)
+    excluded.sort_unstable_by_key(|r| r.start);
+    merge_excluded(excluded)
+}
+
+/// Merge excluded ranges (sorted by start) into a disjoint set, joining
+/// overlapping or adjacent ones that agree on [`ExcludedRange::keep_marks`].
+/// Where two that disagree overlap (only a malformed CHPX makes runs
+/// overlap) the earlier one keeps the overlap.
+fn merge_excluded(ranges: Vec<ExcludedRange>) -> Vec<ExcludedRange> {
+    let mut out: Vec<ExcludedRange> = Vec::with_capacity(ranges.len());
+    for mut range in ranges {
+        if let Some(last) = out.last_mut() {
+            if range.start <= last.end {
+                if range.keep_marks == last.keep_marks {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+                if range.end <= last.end {
+                    continue;
+                }
+                range.start = last.end;
+            }
+        }
+        out.push(range);
+    }
+    out
 }
 
 /// Resolve the character-property segments covering
@@ -694,7 +722,7 @@ mod tests {
 
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let deleted = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
-        assert_eq!(deleted, vec![(3, 6)]);
+        assert_eq!(deleted, vec![excluded(3, 6, false)], "a deleted range loses its marks");
 
         // Hidden text (sprmCFVanish = 1) is excluded the same way: Word
         // does not display it, and it used to surface as visible text.
@@ -703,7 +731,7 @@ mod tests {
         page[401..401 + vanish_grpprl.len()].copy_from_slice(&vanish_grpprl);
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let hidden = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
-        assert_eq!(hidden, vec![(3, 6)]);
+        assert_eq!(hidden, vec![excluded(3, 6, true)], "a hidden range keeps its marks");
     }
 
     /// A piece modifier layers over the CHPX of the characters it covers:
@@ -736,7 +764,7 @@ mod tests {
         assert!(at(4).vanish && at(4).italic && !at(4).bold);
         assert_eq!(
             resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none()),
-            vec![(3, 6)]
+            vec![excluded(3, 6, true)]
         );
     }
 
@@ -918,6 +946,35 @@ mod tests {
         assert!(
             elapsed.as_secs() < 5,
             "5,000 runs × 2,000 queries took {elapsed:?} — likely back to O(runs) per query"
+        );
+    }
+
+    fn excluded(start: u32, end: u32, keep_marks: bool) -> ExcludedRange {
+        ExcludedRange {
+            start,
+            end,
+            keep_marks,
+        }
+    }
+
+    /// Hidden and deleted ranges stay apart where they meet, so a deleted
+    /// range never keeps the marks a hidden one beside it keeps; an overlap
+    /// between them goes to the earlier one.
+    #[test]
+    fn test_merge_excluded_joins_only_ranges_that_agree_on_marks() {
+        assert_eq!(
+            merge_excluded(vec![
+                excluded(0, 3, true),
+                excluded(2, 5, true),
+                excluded(5, 8, false),
+                excluded(6, 7, true),
+                excluded(7, 10, true),
+            ]),
+            vec![
+                excluded(0, 5, true),
+                excluded(5, 8, false),
+                excluded(8, 10, true)
+            ]
         );
     }
 

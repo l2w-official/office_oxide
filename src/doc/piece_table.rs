@@ -396,15 +396,15 @@ pub fn extract_text_range_symbols(
 /// revision-mark text (the same policy already applied to
 /// DOCX's `w:del`): the excluded ranges are cut out on CP boundaries, so a
 /// deleted range straddling a piece boundary or a multi-byte encoding still
-/// slices cleanly. Only the structural marks of an excluded range are kept
-/// (see [`is_structural_mark`]).
-pub fn extract_text_range_excluding_symbols(
+/// slices cleanly. A hidden range keeps its structural marks (see
+/// [`ExcludedRange::keep_marks`]); a deleted one is cut out whole.
+pub(crate) fn extract_text_range_excluding_symbols(
     word_doc: &[u8],
     pieces: &[Piece],
     range_start: u32,
     range_end: u32,
     lid: u16,
-    excluded: &[(u32, u32)],
+    excluded: &[ExcludedRange],
     symbols: &SymbolRuns,
 ) -> String {
     let extract = |a, b| extract_text_range_symbols(word_doc, pieces, a, b, lid, symbols);
@@ -413,9 +413,9 @@ pub fn extract_text_range_excluding_symbols(
     }
     let mut text = String::new();
     let mut cursor = range_start;
-    for &(ex_start, ex_end) in excluded {
-        let ex_start = ex_start.max(range_start);
-        let ex_end = ex_end.min(range_end);
+    for range in excluded {
+        let ex_start = range.start.max(range_start);
+        let ex_end = range.end.min(range_end);
         if ex_end <= ex_start || ex_start >= range_end {
             continue;
         }
@@ -423,7 +423,7 @@ pub fn extract_text_range_excluding_symbols(
             text.push_str(&extract(cursor, ex_start));
         }
         let from = cursor.max(ex_start);
-        if ex_end > from {
+        if range.keep_marks && ex_end > from {
             text.extend(
                 extract(from, ex_end)
                     .chars()
@@ -438,9 +438,22 @@ pub fn extract_text_range_excluding_symbols(
     text
 }
 
+/// A CP range left out of the text Word shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExcludedRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Whether the range's structural marks (see [`is_structural_mark`])
+    /// stay: true for hidden text (`sprmCFVanish`, [MS-DOC] §2.6.1), which
+    /// is still in the document and separates the text around it; false for
+    /// deleted revision text (`sprmCFRMarkDel`), whose paragraphs and rows
+    /// are gone from the accepted view.
+    pub(crate) keep_marks: bool,
+}
+
 /// The marks [MS-DOC] §2.4.1 gives the structure of the text: paragraph
 /// (0x0D), cell or row (0x07), line break (0x0B) and page or section break
-/// (0x0C). Excluding hidden or deleted text keeps them: they separate the
+/// (0x0C). Excluding hidden text keeps them: they separate the
 /// text on either side, and leaving one out glues a paragraph's last word to
 /// the next one's first, or one table cell to the next.
 pub(crate) fn is_structural_mark(c: char) -> bool {
@@ -455,15 +468,23 @@ pub fn extract_text_range_excluding(
     range_start: u32,
     range_end: u32,
     lid: u16,
-    excluded: &[(u32, u32)],
+    deleted: &[(u32, u32)],
 ) -> String {
+    let excluded: Vec<ExcludedRange> = deleted
+        .iter()
+        .map(|&(start, end)| ExcludedRange {
+            start,
+            end,
+            keep_marks: false,
+        })
+        .collect();
     extract_text_range_excluding_symbols(
         word_doc,
         pieces,
         range_start,
         range_end,
         lid,
-        excluded,
+        &excluded,
         &SymbolRuns::none(),
     )
 }

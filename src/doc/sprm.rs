@@ -1024,8 +1024,14 @@ impl ChpProps {
     /// Text Word does not show in the accepted view: deleted revision
     /// text or hidden (`sprmCFVanish`) text.
     pub fn is_excluded(&self) -> bool {
-        (self.f_rmark_del && !crate::read_options::include_deleted_text())
+        self.is_excluded_as_deleted()
             || (self.vanish && !crate::read_options::include_hidden_text())
+    }
+
+    /// Excluded as deleted revision text (`sprmCFRMarkDel`), whether or not
+    /// it is also hidden: gone from the accepted view, its marks included.
+    pub fn is_excluded_as_deleted(&self) -> bool {
+        self.f_rmark_del && !crate::read_options::include_deleted_text()
     }
 }
 

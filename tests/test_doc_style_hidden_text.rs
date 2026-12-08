@@ -434,3 +434,22 @@ fn test_doc_relative_vanish_where_no_paragraph_covers_the_text_stays_visible_and
     let warnings = warnings(&doc);
     assert!(warnings.iter().any(|w| w.contains("relative to its style")), "{warnings:?}");
 }
+
+/// Deleted revision text (`sprmCFRMarkDel`, [MS-DOC] §2.6.1) leaves the flat
+/// text whole, its paragraph and cell marks included: a deleted paragraph or
+/// row is gone from the accepted view. Only hidden text keeps its marks,
+/// since it stays in the document and still separates the text around it.
+#[test]
+fn test_doc_deleted_paragraph_leaves_no_mark_in_the_flat_text() {
+    let paras = [para("Deleted para"), para("Shown last.")];
+    let doc = open(&paras, &[0, 0], 13, &[0x00, 0x08, 0x01], false);
+    let text = doc.plain_text();
+    assert!(!text.contains("Deleted"), "{text:?}");
+    assert!(
+        text.starts_with("Shown last."),
+        "a deleted paragraph left its mark behind: {text:?}"
+    );
+    // The same paragraph hidden keeps its mark.
+    let doc = open(&paras, &[0, 0], 13, &[0x3C, 0x08, 0x01], false);
+    assert!(doc.plain_text().starts_with("\nShown last."), "{:?}", doc.plain_text());
+}
