@@ -64,7 +64,12 @@ fuzz_target!(|data: &[u8]| {
         chpx_grpprl: chpx,
         ..Default::default()
     };
-    let (word_doc, table) = build_streams_with_styles(&paras, &istds, stsh, tweaks);
+    let (mut word_doc, table) = build_streams_with_styles(&paras, &istds, stsh, tweaks);
+    // An odd-length input drops the paragraph properties (lcbPlcfBtePapx =
+    // 0), so hidden text is resolved with the paragraph styles unknown.
+    if data.len() % 2 == 1 {
+        word_doc[0x0106..0x010A].copy_from_slice(&0u32.to_le_bytes());
+    }
     let bytes = build_doc_from_streams(&word_doc, &table);
     if let Ok(doc) = Document::from_reader(Cursor::new(bytes), DocumentFormat::Doc) {
         let _ = doc.plain_text();

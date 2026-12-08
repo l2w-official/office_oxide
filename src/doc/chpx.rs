@@ -29,7 +29,7 @@ use super::styles::{StyleDef, style_vanish};
 /// What the character properties of a run inherit from the style sheet: the
 /// styles, and the paragraph style of each stretch of the main text.
 ///
-/// [MS-DOC] §2.4.6.1 builds a character's properties from its paragraph's
+/// [MS-DOC] §2.4.6.6 builds a character's properties from its paragraph's
 /// style, then its character style (`sprmCIstd`), then its own CHPX. Only the
 /// hidden-text flag (`sprmCFVanish`) is resolved through the styles here: it
 /// decides which text is read at all.
@@ -37,21 +37,53 @@ use super::styles::{StyleDef, style_vanish};
 pub(crate) struct CharStyles<'a> {
     styles: &'a [StyleDef],
     /// `(cp_start, cp_end, istd)` of each paragraph, as
-    /// `papx::paragraph_style_ranges` returns them.
-    paragraphs: &'a [(u32, u32, u16)],
+    /// `papx::paragraph_style_ranges` returns them; `None` when the
+    /// paragraphs' styles could not be read (no PAPX), so the style value a
+    /// relative operand needs is unknown.
+    paragraphs: Option<&'a [(u32, u32, u16)]>,
 }
 
 impl<'a> CharStyles<'a> {
-    pub(crate) fn new(styles: &'a [StyleDef], paragraphs: &'a [(u32, u32, u16)]) -> Self {
+    pub(crate) fn new(styles: &'a [StyleDef], paragraphs: Option<&'a [(u32, u32, u16)]>) -> Self {
         Self { styles, paragraphs }
     }
 
-    /// No style sheet: every run's own CHPX alone decides.
+    /// No style sheet: every run's own CHPX alone decides, and a relative
+    /// operand, whose style value is unknown, leaves the run shown.
     pub(crate) fn none() -> Self {
         Self {
             styles: &[],
-            paragraphs: &[],
+            paragraphs: None,
         }
+    }
+
+    /// Whether a relative `sprmCFVanish` operand ([MS-DOC] §2.9.327) can be
+    /// resolved: the style sheet was read, and the paragraphs' styles too
+    /// whenever any style states hidden text.
+    pub(crate) fn resolves_relative_vanish(&self) -> bool {
+        !self.styles.is_empty()
+            && (self.paragraphs.is_some() || self.styles.iter().all(|s| s.own_vanish.is_none()))
+    }
+}
+
+/// Whether any run carries a relative `sprmCFVanish` operand (`0x80`/`0x81`,
+/// [MS-DOC] §2.9.327): the runs whose hidden-text flag needs the styles.
+pub(crate) fn has_relative_vanish(runs: &[FkpRun]) -> bool {
+    runs.iter().any(|r| {
+        extract_chp_props(&r.grpprl)
+            .vanish_operand
+            .is_some_and(super::sprm::is_relative_toggle)
+    })
+}
+
+/// A run's hidden-text flag from its own operand and the style value beneath
+/// it, `None` when that value is unknown: then a relative operand leaves the
+/// run shown, since hiding text takes certainty.
+fn resolve_vanish(operand: Option<u8>, style_hidden: Option<bool>) -> bool {
+    match (operand, style_hidden) {
+        (Some(op), Some(style)) => toggle(op, style),
+        (Some(op), None) => !super::sprm::is_relative_toggle(op) && toggle(op, false),
+        (None, style) => style.unwrap_or(false),
     }
 }
 
@@ -319,24 +351,50 @@ pub(crate) fn resolve_chp_cp_runs(
 }
 
 /// Resolve each run's hidden-text flag through the style sheet ([MS-DOC]
-/// §2.4.6.1): the paragraph style's value (with its `istdBase` chain), then
+/// §2.4.6.6): the paragraph style's value (with its `istdBase` chain), then
 /// the character style's (`sprmCIstd`) over it, then the run's own
 /// `sprmCFVanish`, whose `0x80`/`0x81` operands are relative to that style
-/// value (§2.9.339).
+/// value (§2.9.327).
 ///
 /// A paragraph style can hide text no CHPX run covers, so the result covers
 /// the paragraphs as well as the runs, split wherever either changes.
-/// Returns `runs` untouched when no style states hidden text: the flag each
-/// run decoded alone, against a style that shows, is then already right.
+///
+/// When the style value is unknown (no style sheet, or no paragraph styles
+/// while some style states hidden text), a relative operand leaves its run
+/// shown — the rule before styles were read — rather than resolving it
+/// against "shown", which hid the runs whose `0x81` shows them.
 fn apply_style_vanish(
     runs: Vec<(u32, u32, ChpProps)>,
     styles: CharStyles,
 ) -> Vec<(u32, u32, ChpProps)> {
-    if styles.styles.iter().all(|s| s.own_vanish.is_none()) {
+    // No style sheet: the flag each run decoded alone stands.
+    if styles.styles.is_empty() {
         return runs;
     }
-    let mut paragraphs: Vec<(u32, u32, u16)> = styles
-        .paragraphs
+    let set = |mut runs: Vec<(u32, u32, ChpProps)>,
+               style_of: &dyn Fn(&ChpProps) -> Option<bool>| {
+        for (_, _, props) in &mut runs {
+            props.vanish = resolve_vanish(props.vanish_operand, style_of(props));
+        }
+        runs
+    };
+    // No style hides: every style value is "shown".
+    if styles.styles.iter().all(|s| s.own_vanish.is_none()) {
+        return set(runs, &|_| Some(false));
+    }
+    let Some(para_ranges) = styles.paragraphs else {
+        // The paragraph styles are unknown; a character style decides only
+        // when its value does not depend on the paragraph's.
+        return set(runs, &|props| {
+            let istd = props.istd_char?;
+            let (shown, hidden) = (
+                style_vanish(styles.styles, istd, false),
+                style_vanish(styles.styles, istd, true),
+            );
+            (shown == hidden).then_some(shown)
+        });
+    };
+    let mut paragraphs: Vec<(u32, u32, u16)> = para_ranges
         .iter()
         .copied()
         .filter(|(a, b, _)| b > a)
@@ -376,10 +434,7 @@ fn apply_style_vanish(
                 None => from_paragraph,
             }
         });
-        props.vanish = match props.vanish_operand {
-            Some(operand) => toggle(operand, style_hidden),
-            None => style_hidden,
-        };
+        props.vanish = resolve_vanish(props.vanish_operand, Some(style_hidden));
         match out.last_mut() {
             Some(last) if last.1 == a && last.2 == props => last.1 = b,
             _ => out.push((a, b, props)),
@@ -389,7 +444,7 @@ fn apply_style_vanish(
 }
 
 /// Layer each piece's own property modifier (`Pcd.prm`, resolved into
-/// `Piece::prm_grpprl`) over the CHPX runs it covers. [MS-DOC] §2.4.6.1:
+/// `Piece::prm_grpprl`) over the CHPX runs it covers. [MS-DOC] §2.4.6.6:
 /// a character's properties are its CHPX, then the piece's `prm`.
 ///
 /// Returns the input untouched when no piece carries a modifier (every

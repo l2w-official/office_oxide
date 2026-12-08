@@ -394,10 +394,10 @@ pub fn extract_text_range_symbols(
 ///
 /// This is what applies the "accepted view" policy for DOC's deleted
 /// revision-mark text (the same policy already applied to
-/// DOCX's `w:del`): the excluded ranges are simply never read, rather than
-/// read and then filtered out of the decoded string, so a deleted range
-/// straddling a piece boundary or a multi-byte encoding still slices
-/// cleanly on a CP boundary.
+/// DOCX's `w:del`): the excluded ranges are cut out on CP boundaries, so a
+/// deleted range straddling a piece boundary or a multi-byte encoding still
+/// slices cleanly. Only the structural marks of an excluded range are kept
+/// (see [`is_structural_mark`]).
 pub fn extract_text_range_excluding_symbols(
     word_doc: &[u8],
     pieces: &[Piece],
@@ -422,6 +422,14 @@ pub fn extract_text_range_excluding_symbols(
         if cursor < ex_start {
             text.push_str(&extract(cursor, ex_start));
         }
+        let from = cursor.max(ex_start);
+        if ex_end > from {
+            text.extend(
+                extract(from, ex_end)
+                    .chars()
+                    .filter(|&c| is_structural_mark(c)),
+            );
+        }
         cursor = cursor.max(ex_end);
     }
     if cursor < range_end {
@@ -436,8 +444,8 @@ pub fn extract_text_range_excluding_symbols(
 /// state, so a masked character reads exactly as a removed one.
 pub(crate) const EXCLUDED_CP_MASK: char = '\x01';
 
-/// As [`extract_text_range_excluding_symbols`], but each excluded CP becomes
-/// one [`EXCLUDED_CP_MASK`] instead of disappearing.
+/// As [`extract_text_range_excluding_symbols`], but each excluded character
+/// becomes one [`EXCLUDED_CP_MASK`] instead of disappearing.
 ///
 /// A subdocument is cut into its stories (`PlcfHdd`, `PlcfandTxt`,
 /// `PlcftxbxTxt`) at CP offsets into its raw text. Removing excluded text
@@ -456,15 +464,12 @@ pub(crate) fn extract_text_range_masking_symbols(
     let extract = |a, b| extract_text_range_symbols(word_doc, pieces, a, b, lid, symbols);
     let mut text = String::new();
     let mut cursor = range_start;
-    // A mask is only ever written for a CP some piece holds: the piece table
-    // is bounded by the text budget, a range named past it is not.
-    let held_end = pieces.last().map_or(0, |p| p.cp_end);
     // `excluded` is sorted and disjoint: start at the first range that ends
     // past the start of this story.
     let first = excluded.partition_point(|&(_, end)| end <= range_start);
     for &(ex_start, ex_end) in &excluded[first..] {
         let ex_start = ex_start.max(range_start);
-        let ex_end = ex_end.min(range_end).min(held_end);
+        let ex_end = ex_end.min(range_end);
         if ex_start >= range_end {
             break;
         }
@@ -476,7 +481,9 @@ pub(crate) fn extract_text_range_masking_symbols(
         }
         let from = cursor.max(ex_start);
         if ex_end > from {
-            text.extend(std::iter::repeat_n(EXCLUDED_CP_MASK, (ex_end - from) as usize));
+            // As many masks as the range reads characters: nothing is written
+            // for a CP no piece backs, as for text that is read.
+            text.extend(extract(from, ex_end).chars().map(|_| EXCLUDED_CP_MASK));
         }
         cursor = cursor.max(ex_end);
     }
@@ -484,6 +491,15 @@ pub(crate) fn extract_text_range_masking_symbols(
         text.push_str(&extract(cursor, range_end));
     }
     text
+}
+
+/// The marks [MS-DOC] §2.4.1 gives the structure of the text: paragraph
+/// (0x0D), cell or row (0x07), line break (0x0B) and page or section break
+/// (0x0C). Excluding hidden or deleted text keeps them: they separate the
+/// text on either side, and leaving one out glues a paragraph's last word to
+/// the next one's first, or one table cell to the next.
+pub(crate) fn is_structural_mark(c: char) -> bool {
+    matches!(c, '\r' | '\x07' | '\x0B' | '\x0C')
 }
 
 /// As [`extract_text_range_excluding_symbols`], with no run in a symbol font.
