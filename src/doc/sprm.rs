@@ -880,6 +880,11 @@ pub fn extract_pap_props(grpprl: &[u8]) -> PapProps {
     props
 }
 
+/// `istd` 10, the default character style ("Default Paragraph Font",
+/// [MS-DOC] §2.9.271 reserves it): the only character style under which
+/// `sprmCMajority` (0xCA47, §2.6.1) applies.
+const ISTD_DEFAULT_PARAGRAPH_FONT: u16 = 10;
+
 /// Decode a ToggleOperand ([MS-DOC] §2.9.327) against the value in force:
 /// `0x00` off, `0x01` on, `0x80` the value in force (the style's), `0x81`
 /// its negation. Reading every non-zero operand as *on* turned `0x80` ("same
@@ -902,7 +907,8 @@ pub(crate) fn is_relative_toggle(operand: u8) -> bool {
     operand & 0x80 != 0
 }
 
-/// Whether a ToggleOperand is one [MS-DOC] §2.9.327 defines.
+/// Whether a ToggleOperand is one [MS-DOC] §2.9.327 defines: `0x00`, `0x01`,
+/// `0x80` or `0x81`.
 pub(crate) fn is_valid_toggle(operand: u8) -> bool {
     matches!(operand, 0x00 | 0x01 | 0x80 | 0x81)
 }
@@ -960,6 +966,10 @@ pub struct ChpProps {
     /// grpprl carried, `None` when it carried none. `0x80`/`0x81` are relative
     /// to the style's value (§2.9.327), which only the style sheet knows.
     pub vanish_operand: Option<u8>,
+    /// A `sprmCFVanish` (0x083C) operand that is not a ToggleOperand
+    /// ([MS-DOC] §2.9.327) was ignored: it states nothing, so the text keeps
+    /// the hidden-text value it had. Kept only to report the damage.
+    pub vanish_ignored: bool,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
     /// `sprmCFSmallCaps` (0x083A): displayed in small capitals.
@@ -1006,6 +1016,7 @@ impl ChpProps {
             ftc_other: None,
             istd_char: None,
             vanish_operand: None,
+            vanish_ignored: false,
             ..self.clone()
         }
     }
@@ -1013,8 +1024,14 @@ impl ChpProps {
     /// Text Word does not show in the accepted view: deleted revision
     /// text or hidden (`sprmCFVanish`) text.
     pub fn is_excluded(&self) -> bool {
-        (self.f_rmark_del && !crate::read_options::include_deleted_text())
+        self.is_excluded_as_deleted()
             || (self.vanish && !crate::read_options::include_hidden_text())
+    }
+
+    /// Excluded as deleted revision text (`sprmCFRMarkDel`), whether or not
+    /// it is also hidden: gone from the accepted view, its marks included.
+    pub fn is_excluded_as_deleted(&self) -> bool {
+        self.f_rmark_del && !crate::read_options::include_deleted_text()
     }
 }
 
@@ -1159,11 +1176,42 @@ chp_sprm_dispatch! {
         props.reset_vanish_to_style();
     }
 
-    /// CMajorityOperand (spra 6): properties equal to those its list names
-    /// are reset to the paragraph style's ([MS-DOC] §2.6.1). For hidden text
-    /// that is the style's value, whichever value the run had.
-    "sprmCMajority" @ "2.6.1" => [0xCA47] (props, _operand) {
-        props.reset_vanish_to_style();
+    /// CMajorityOperand (spra 6, [MS-DOC] §2.6.1 and §2.9.39): a `grpprl` of
+    /// character SPRMs. Each property whose value in the text equals its value
+    /// in that list (its default when the list does not state it) is reset to
+    /// the paragraph style's. The SPRM MUST be ignored unless the text's
+    /// character style is the default one, `istd` 10. Only hidden text is
+    /// resolved here.
+    "sprmCMajority" @ "2.6.1" => [0xCA47] (props, operand) {
+        if props.istd_char.is_some_and(|istd| istd != ISTD_DEFAULT_PARAGRAPH_FONT) {
+            return;
+        }
+        let listed = extract_chp_props(operand);
+        // A relative or corrupt operand in the list names no value to compare.
+        let majority = match listed.vanish_operand {
+            None | Some(0x00) => false,
+            Some(0x01) => true,
+            Some(_) => return,
+        };
+        match props.vanish_operand {
+            // The run's value is known: reset it only when it equals the
+            // list's.
+            Some(op @ (0x00 | 0x01)) => {
+                if (op == 0x01) == majority {
+                    props.reset_vanish_to_style();
+                }
+            },
+            // The style's opposite: equal to the list's value only where the
+            // style's is the opposite of it, where the reset gives that
+            // opposite; otherwise it is already that opposite. Either way the
+            // run ends with the opposite of the list's value.
+            Some(0x81) => {
+                props.vanish = !majority;
+                props.vanish_operand = Some(u8::from(!majority));
+            },
+            // Already the style's value (`0x80`, or nothing stated).
+            _ => {},
+        }
     }
 
     /// Signed 2-byte integer (spra 2): an index into the font table
@@ -1207,6 +1255,14 @@ chp_sprm_dispatch! {
     /// ToggleOperand (1 byte, spra 0): hidden text.
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
         if let Some(&b) = operand.first() {
+            // [MS-DOC] §2.9.327 defines no other operand. Hidden text decides
+            // whether text is read at all, so a corrupt operand states nothing
+            // rather than being read as POI's `getCHPFlag` reads it (a
+            // high-bit value as relative), which hid whole styles.
+            if !is_valid_toggle(b) {
+                props.vanish_ignored = true;
+                return;
+            }
             // `0x80`/`0x81` are relative to the style's value ([MS-DOC]
             // §2.9.327), not to an earlier operand, and no style is known
             // here: a relative operand leaves the run shown, as hiding takes
@@ -2137,10 +2193,12 @@ mod tests {
     fn test_every_registered_chp_opcode_changes_the_decoded_props() {
         for &(opcode, name, _) in CHP_SPRM_REGISTRY {
             // The resets show only against something to reset: a hidden run.
-            let prefix: &[u8] = if matches!(opcode, 0x2A33 | 0xCA47) {
-                &[0x3C, 0x08, 0x01]
-            } else {
-                &[]
+            // sprmCMajority's list below states no hidden text, so it resets
+            // a run shown as the default is.
+            let prefix: &[u8] = match opcode {
+                0x2A33 => &[0x3C, 0x08, 0x01],
+                0xCA47 => &[0x3C, 0x08, 0x00],
+                _ => &[],
             };
             let mut grpprl = prefix.to_vec();
             grpprl.extend_from_slice(&opcode.to_le_bytes());
@@ -2294,10 +2352,38 @@ mod tests {
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]), (false, Some(0x80)));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]), (false, Some(0x00)));
         assert_eq!(with(&[]), (false, None));
+        // An operand no ToggleOperand has states nothing, and is reported.
+        for corrupt in [0x02, 0x05, 0x7F, 0x82, 0x83, 0xFF] {
+            assert_eq!(with(&[0x3C, 0x08, corrupt]), (false, None), "{corrupt:#04X}");
+            assert_eq!(with(&[0x3C, 0x08, 0x01, 0x3C, 0x08, corrupt]), (true, Some(0x01)));
+            assert!(extract_chp_props(&[0x3C, 0x08, corrupt]).vanish_ignored);
+        }
+        assert!(!extract_chp_props(&[0x3C, 0x08, 0x81]).vanish_ignored);
         // sprmCIstd, sprmCPlain and sprmCMajority reset it to the style's.
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x30, 0x4A, 0x01, 0x00]), (false, None));
         assert_eq!(with(&[0x3C, 0x08, 0x01, 0x33, 0x2A, 0x00]), (false, None));
-        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x47, 0xCA, 0x00]), (false, None));
+        // sprmCMajority only where the run's value equals its list's
+        // (default shown when the list states none), and not under a
+        // character style other than istd 10.
+        assert_eq!(with(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x00]), (false, None));
+        assert_eq!(with(&[0x3C, 0x08, 0x01, 0x47, 0xCA, 0x00]), (true, Some(0x01)));
+        let majority_hidden = [0x47, 0xCA, 0x03, 0x3C, 0x08, 0x01];
+        assert_eq!(with(&[&[0x3C, 0x08, 0x01][..], &majority_hidden].concat()), (false, None));
+        assert_eq!(
+            with(&[&[0x3C, 0x08, 0x00][..], &majority_hidden].concat()),
+            (false, Some(0x00))
+        );
+        // `0x81` ends as the opposite of the list's value, whatever the style.
+        assert_eq!(
+            with(&[&[0x3C, 0x08, 0x81][..], &majority_hidden].concat()),
+            (false, Some(0x00))
+        );
+        assert_eq!(with(&[0x3C, 0x08, 0x81, 0x47, 0xCA, 0x00]), (true, Some(0x01)));
+        assert_eq!(with(&[0x3C, 0x08, 0x80, 0x47, 0xCA, 0x00]), (false, Some(0x80)));
+        let under_istd =
+            |istd: u8| with(&[0x30, 0x4A, istd, 0x00, 0x3C, 0x08, 0x00, 0x47, 0xCA, 0x00]);
+        assert_eq!(under_istd(10), (false, None));
+        assert_eq!(under_istd(4), (false, Some(0x00)));
         assert_eq!(with(&[0x30, 0x4A, 0x01, 0x00, 0x3C, 0x08, 0x01]), (true, Some(0x01)));
     }
 

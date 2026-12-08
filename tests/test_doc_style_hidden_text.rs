@@ -31,8 +31,9 @@ fn para(text: &'static str) -> Para {
 /// paragraph style based on it that states nothing itself (istd 2), a
 /// character style that hides its text (istd 3), a character style that
 /// states nothing (istd 4), a character style whose `0x81` flips the value
-/// beneath it (istd 5), and a paragraph style with an operand no
-/// ToggleOperand has (istd 6).
+/// beneath it (istd 5), and paragraph styles with an operand no
+/// ToggleOperand has: over a visible style (istd 6, 7 and 8, the last two
+/// with the high bit set) and over a hidden one (istd 9).
 fn styles() -> Vec<Style<'static>> {
     vec![
         Style::new(0, "Normal"),
@@ -42,6 +43,9 @@ fn styles() -> Vec<Style<'static>> {
         Style::based_on("Plain Run", 0).kind(2).font(0),
         Style::based_on("Flip Run", 0).kind(2).hidden(0x81),
         Style::based_on("Corrupt Hidden", 0).hidden(0x05),
+        Style::based_on("Corrupt High", 0).hidden(0x83),
+        Style::based_on("Corrupt Max", 0).hidden(0xFF),
+        Style::based_on("Corrupt Over Hidden", 1).hidden(0x05),
     ]
 }
 
@@ -317,14 +321,135 @@ fn test_doc_vanish_before_a_style_reset_in_the_same_list_does_not_count() {
 }
 
 /// A style's `sprmCFVanish` with an operand no ToggleOperand has ([MS-DOC]
-/// §2.9.327) is read as POI reads it, as "off": a corrupt operand never
-/// hides whole paragraphs, and the file says the style sheet is damaged.
+/// §2.9.327 defines only `0x00`, `0x01`, `0x80` and `0x81`) states nothing:
+/// the style takes its base style's value. Reading a high-bit operand such as
+/// `0x83` or `0xFF` as relative hid every paragraph of a style based on a
+/// visible one, while the warning said that text was shown.
 #[test]
-fn test_doc_style_with_a_corrupt_vanish_operand_shows_its_text_and_warns() {
-    let paras = [para("Shown styled."), para("Shown after.")];
-    let doc = open_patched(&paras, &[6, 0], &style_sheet(&styles()), FibTweaks::default(), |_| {});
-    for (name, text) in outputs(&doc) {
-        assert!(text.contains("Shown styled."), "{name}: {text:?}");
+fn test_doc_style_with_a_corrupt_vanish_operand_states_nothing_and_warns() {
+    for istd in [7, 8, 6] {
+        let paras = [para("Shown styled."), para("Shown after.")];
+        let doc =
+            open_patched(&paras, &[istd, 0], &style_sheet(&styles()), FibTweaks::default(), |_| {});
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown styled."), "istd {istd} {name}: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("hidden-text") && w.contains("ignored")),
+            "istd {istd}: {warnings:?}"
+        );
     }
-    assert!(warnings(&doc).iter().any(|w| w.contains("hidden-text")), "{:?}", warnings(&doc));
+    // Over a hidden base style the text stays hidden: the operand says nothing.
+    let paras = [para("Secret styled"), para("Shown after.")];
+    assert_left_out_then_kept(&paras, &[9, 0], 0, &[], "Secret");
+}
+
+/// A run's own `sprmCFVanish` with an operand no ToggleOperand has states
+/// nothing either: the run takes its style's value, and the file says so.
+#[test]
+fn test_doc_run_with_a_corrupt_vanish_operand_takes_its_style_value() {
+    for operand in [0x83, 0xFF, 0x05] {
+        let grpprl = [0x3C, 0x08, operand];
+        let paras = [para("Shown corrupt."), para("Shown after.")];
+        let doc = open(&paras, &[0, 0], 14, &grpprl, false);
+        for (name, text) in outputs(&doc) {
+            assert!(text.contains("Shown corrupt."), "{operand:#04X} {name}: {text:?}");
+        }
+        let warnings = warnings(&doc);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("run(s)") && w.contains("ignored")),
+            "{operand:#04X}: {warnings:?}"
+        );
+        // In a hidden paragraph the run is hidden with it.
+        let paras = [para("Secret corrupt"), para("Shown after.")];
+        for (name, text) in outputs(&open(&paras, &[1, 0], 14, &grpprl, false)) {
+            assert!(!text.contains("Secret"), "{operand:#04X} {name}: {text:?}");
+            assert!(text.contains("Shown after."), "{operand:#04X} {name}: {text:?}");
+        }
+    }
+}
+
+/// `sprmCMajority` (0xCA47, [MS-DOC] §2.6.1) resets a property to the
+/// paragraph style's only where the text's value equals the value its
+/// CMajorityOperand list states (§2.9.39; the default when it states none),
+/// and MUST be ignored under any character style but the default (`istd` 10).
+/// Resetting unconditionally hid a run whose own `sprmCFVanish 0x00` shows
+/// it inside a hidden-styled paragraph.
+#[test]
+fn test_doc_majority_resets_hidden_text_only_where_the_values_match() {
+    let paras = [para("Run majority."), para("Secret styled")];
+    let shown_in_hidden_paragraph = |grpprl: &[u8], expect_shown: bool| {
+        for (name, text) in outputs(&open(&paras, &[1, 1], 14, grpprl, false)) {
+            assert_eq!(
+                text.contains("Run majority."),
+                expect_shown,
+                "{grpprl:02X?} {name}: {text:?}"
+            );
+            assert!(!text.contains("Secret"), "{grpprl:02X?} {name}: {text:?}");
+        }
+    };
+    // Shown by the run (0x00); the list says hidden (0x01): no match, shown.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x01], true);
+    // The list says shown, as the run is: reset to the hidden style.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x00], false);
+    // A list stating no hidden text compares with the default, shown: reset.
+    shown_in_hidden_paragraph(&[0x3C, 0x08, 0x00, 0x47, 0xCA, 0x00], false);
+    // Under a character style other than istd 10 the SPRM is ignored.
+    shown_in_hidden_paragraph(
+        &[
+            0x30, 0x4A, 0x04, 0x00, 0x3C, 0x08, 0x00, 0x47, 0xCA, 0x03, 0x3C, 0x08, 0x00,
+        ],
+        true,
+    );
+}
+
+/// A CP no paragraph's PAPX covers has no known paragraph style, so a
+/// relative `sprmCFVanish` there (`0x81`, [MS-DOC] §2.9.327) cannot be
+/// resolved: the run stays shown and the file says so, as when no paragraph
+/// style can be read at all. Taking "shown" as the style there hid the run.
+#[test]
+fn test_doc_relative_vanish_where_no_paragraph_covers_the_text_stays_visible_and_warns() {
+    let paras = [para("Gap flipped."), para("Secret styled")];
+    let tweaks = FibTweaks {
+        chpx_runs: 13,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    // The first PAPX FKP page (right after the two FIB pages) starts its
+    // paragraph 4 characters late: CPs 0..4 belong to no paragraph.
+    let gap = |wd: &mut Vec<u8>| {
+        let at = 2 * 512;
+        let fc0 = u32::from_le_bytes(wd[at..at + 4].try_into().unwrap());
+        wd[at..at + 4].copy_from_slice(&(fc0 + 2 * 4).to_le_bytes());
+    };
+    let doc = open_patched(&paras, &[1, 1], &style_sheet(&styles()), tweaks, gap);
+    let text = doc.plain_text();
+    assert!(text.contains("Gap flipped."), "a run of unknown style was hidden: {text:?}");
+    assert!(!text.contains("Secret"), "{text:?}");
+    let warnings = warnings(&doc);
+    assert!(warnings.iter().any(|w| w.contains("relative to its style")), "{warnings:?}");
+}
+
+/// Deleted revision text (`sprmCFRMarkDel`, [MS-DOC] §2.6.1) leaves the flat
+/// text whole, its paragraph and cell marks included: a deleted paragraph or
+/// row is gone from the accepted view. Only hidden text keeps its marks,
+/// since it stays in the document and still separates the text around it.
+#[test]
+fn test_doc_deleted_paragraph_leaves_no_mark_in_the_flat_text() {
+    let paras = [para("Deleted para"), para("Shown last.")];
+    let doc = open(&paras, &[0, 0], 13, &[0x00, 0x08, 0x01], false);
+    let text = doc.plain_text();
+    assert!(!text.contains("Deleted"), "{text:?}");
+    assert!(
+        text.starts_with("Shown last."),
+        "a deleted paragraph left its mark behind: {text:?}"
+    );
+    // The same paragraph hidden keeps its mark.
+    let doc = open(&paras, &[0, 0], 13, &[0x3C, 0x08, 0x01], false);
+    assert!(doc.plain_text().starts_with("\nShown last."), "{:?}", doc.plain_text());
 }

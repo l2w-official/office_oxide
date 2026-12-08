@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use super::piece_table::Piece;
+use super::piece_table::{ExcludedRange, Piece};
 use super::sprm::{ChpProps, extract_chp_props, toggle};
 use super::styles::{StyleDef, style_vanish};
 
@@ -74,6 +74,14 @@ pub(crate) fn has_relative_vanish(runs: &[FkpRun]) -> bool {
             .vanish_operand
             .is_some_and(super::sprm::is_relative_toggle)
     })
+}
+
+/// How many runs carry a `sprmCFVanish` operand that is not a ToggleOperand
+/// ([MS-DOC] §2.9.327), which states nothing and is ignored.
+pub(crate) fn count_ignored_vanish(runs: &[FkpRun]) -> usize {
+    runs.iter()
+        .filter(|r| extract_chp_props(&r.grpprl).vanish_ignored)
+        .count()
 }
 
 /// A run's hidden-text flag from its own operand and the style value beneath
@@ -233,19 +241,47 @@ pub(crate) fn resolve_excluded_cp_ranges_from_runs(
     pieces: &[Piece],
     text_len: u32,
     styles: CharStyles,
-) -> Vec<(u32, u32)> {
+) -> Vec<ExcludedRange> {
     // Through `resolve_chp_cp_runs`, so a piece modifier that deletes or
     // hides a piece's text counts as well as the run's own CHPX, and a style
     // that hides it as well.
-    let mut deleted: Vec<(u32, u32)> = resolve_chp_cp_runs(runs, pieces, styles)
+    let mut excluded: Vec<ExcludedRange> = resolve_chp_cp_runs(runs, pieces, styles)
         .into_iter()
         .filter(|(_, _, props)| props.is_excluded())
-        .map(|(a, b, _)| (a.min(text_len), b.min(text_len)))
-        .filter(|(a, b)| b > a)
+        .map(|(a, b, props)| ExcludedRange {
+            start: a.min(text_len),
+            end: b.min(text_len),
+            keep_marks: !props.is_excluded_as_deleted(),
+        })
+        .filter(|r| r.end > r.start)
         .collect();
 
-    deleted.sort_unstable_by_key(|&(s, _)| s);
-    merge_ranges(deleted)
+    excluded.sort_unstable_by_key(|r| r.start);
+    merge_excluded(excluded)
+}
+
+/// Merge excluded ranges (sorted by start) into a disjoint set, joining
+/// overlapping or adjacent ones that agree on [`ExcludedRange::keep_marks`].
+/// Where two that disagree overlap (only a malformed CHPX makes runs
+/// overlap) the earlier one keeps the overlap.
+fn merge_excluded(ranges: Vec<ExcludedRange>) -> Vec<ExcludedRange> {
+    let mut out: Vec<ExcludedRange> = Vec::with_capacity(ranges.len());
+    for mut range in ranges {
+        if let Some(last) = out.last_mut() {
+            if range.start <= last.end {
+                if range.keep_marks == last.keep_marks {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+                if range.end <= last.end {
+                    continue;
+                }
+                range.start = last.end;
+            }
+        }
+        out.push(range);
+    }
+    out
 }
 
 /// Resolve the character-property segments covering
@@ -350,6 +386,72 @@ pub(crate) fn resolve_chp_cp_runs(
     apply_style_vanish(apply_piece_prms(out, pieces), styles)
 }
 
+/// The hidden-text value of the styles beneath a run ([MS-DOC] §2.4.6.6): its
+/// paragraph style's, then its character style's over it. `None` when no
+/// paragraph style is known and no character style decides alone (its value
+/// would depend on the paragraph's).
+fn style_hidden_at(styles: &[StyleDef], para: Option<u16>, istd_char: Option<u16>) -> Option<bool> {
+    match (para, istd_char) {
+        (Some(para), istd_char) => {
+            let from_paragraph = style_vanish(styles, para, false);
+            Some(match istd_char {
+                Some(istd) => style_vanish(styles, istd, from_paragraph),
+                None => from_paragraph,
+            })
+        },
+        (None, Some(istd)) => {
+            let shown = style_vanish(styles, istd, false);
+            (shown == style_vanish(styles, istd, true)).then_some(shown)
+        },
+        (None, None) => None,
+    }
+}
+
+/// Whether some run's relative `sprmCFVanish` operand (`0x80`/`0x81`,
+/// [MS-DOC] §2.9.327) is left unresolved, and its run shown, because the
+/// style value beneath it is unknown: the style sheet or the paragraph styles
+/// could not be read, or no paragraph covers the run (a gap in the PAPX).
+pub(crate) fn relative_vanish_unresolved(
+    runs: &[FkpRun],
+    pieces: &[Piece],
+    styles: CharStyles,
+) -> bool {
+    if !has_relative_vanish(runs) {
+        return false;
+    }
+    if !styles.resolves_relative_vanish() {
+        return true;
+    }
+    // Every style value is known where no style hides; otherwise the
+    // paragraphs were read, and a run is unresolved only outside them.
+    let Some(paragraphs) = styles.paragraphs else {
+        return false;
+    };
+    if styles.styles.iter().all(|s| s.own_vanish.is_none()) {
+        return false;
+    }
+    let mut covered: Vec<(u32, u32)> = paragraphs
+        .iter()
+        .filter(|&&(a, b, _)| b > a)
+        .map(|&(a, b, _)| (a, b))
+        .collect();
+    covered.sort_unstable_by_key(|&(a, _)| a);
+    let covered = merge_ranges(covered);
+    let is_covered = |a: u32, b: u32| {
+        let after = covered.partition_point(|&(start, _)| start <= a);
+        after.checked_sub(1).is_some_and(|i| covered[i].1 >= b)
+    };
+    resolve_chp_cp_runs(runs, pieces, CharStyles::none())
+        .iter()
+        .any(|(a, b, props)| {
+            props
+                .vanish_operand
+                .is_some_and(super::sprm::is_relative_toggle)
+                && style_hidden_at(styles.styles, None, props.istd_char).is_none()
+                && !is_covered(*a, *b)
+        })
+}
+
 /// Resolve each run's hidden-text flag through the style sheet ([MS-DOC]
 /// §2.4.6.6): the paragraph style's value (with its `istdBase` chain), then
 /// the character style's (`sprmCIstd`) over it, then the run's own
@@ -383,16 +485,8 @@ fn apply_style_vanish(
         return set(runs, &|_| Some(false));
     }
     let Some(para_ranges) = styles.paragraphs else {
-        // The paragraph styles are unknown; a character style decides only
-        // when its value does not depend on the paragraph's.
-        return set(runs, &|props| {
-            let istd = props.istd_char?;
-            let (shown, hidden) = (
-                style_vanish(styles.styles, istd, false),
-                style_vanish(styles.styles, istd, true),
-            );
-            (shown == hidden).then_some(shown)
-        });
+        // The paragraph styles are unknown.
+        return set(runs, &|props| style_hidden_at(styles.styles, None, props.istd_char));
     };
     let mut paragraphs: Vec<(u32, u32, u16)> = para_ranges
         .iter()
@@ -417,7 +511,7 @@ fn apply_style_vanish(
         (cp < *end).then_some(value)
     }
 
-    let mut cache: HashMap<(Option<u16>, Option<u16>), bool> = HashMap::new();
+    let mut cache: HashMap<(Option<u16>, Option<u16>), Option<bool>> = HashMap::new();
     let mut out: Vec<(u32, u32, ChpProps)> = Vec::with_capacity(runs.len());
     for pair in bounds.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -427,14 +521,13 @@ fn apply_style_vanish(
             continue;
         }
         let mut props = run.cloned().unwrap_or_default();
-        let style_hidden = *cache.entry((para, props.istd_char)).or_insert_with(|| {
-            let from_paragraph = para.is_some_and(|istd| style_vanish(styles.styles, istd, false));
-            match props.istd_char {
-                Some(istd) => style_vanish(styles.styles, istd, from_paragraph),
-                None => from_paragraph,
-            }
-        });
-        props.vanish = resolve_vanish(props.vanish_operand, Some(style_hidden));
+        // A CP no paragraph covers (a gap in the PAPX) has no known
+        // paragraph style: as when none can be read, a relative operand there
+        // leaves its run shown (reported by `relative_vanish_unresolved`).
+        let style_hidden = *cache
+            .entry((para, props.istd_char))
+            .or_insert_with(|| style_hidden_at(styles.styles, para, props.istd_char));
+        props.vanish = resolve_vanish(props.vanish_operand, style_hidden);
         match out.last_mut() {
             Some(last) if last.1 == a && last.2 == props => last.1 = b,
             _ => out.push((a, b, props)),
@@ -629,7 +722,7 @@ mod tests {
 
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let deleted = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
-        assert_eq!(deleted, vec![(3, 6)]);
+        assert_eq!(deleted, vec![excluded(3, 6, false)], "a deleted range loses its marks");
 
         // Hidden text (sprmCFVanish = 1) is excluded the same way: Word
         // does not display it, and it used to surface as visible text.
@@ -638,7 +731,7 @@ mod tests {
         page[401..401 + vanish_grpprl.len()].copy_from_slice(&vanish_grpprl);
         let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let hidden = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none());
-        assert_eq!(hidden, vec![(3, 6)]);
+        assert_eq!(hidden, vec![excluded(3, 6, true)], "a hidden range keeps its marks");
     }
 
     /// A piece modifier layers over the CHPX of the characters it covers:
@@ -671,7 +764,7 @@ mod tests {
         assert!(at(4).vanish && at(4).italic && !at(4).bold);
         assert_eq!(
             resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6, CharStyles::none()),
-            vec![(3, 6)]
+            vec![excluded(3, 6, true)]
         );
     }
 
@@ -853,6 +946,35 @@ mod tests {
         assert!(
             elapsed.as_secs() < 5,
             "5,000 runs × 2,000 queries took {elapsed:?} — likely back to O(runs) per query"
+        );
+    }
+
+    fn excluded(start: u32, end: u32, keep_marks: bool) -> ExcludedRange {
+        ExcludedRange {
+            start,
+            end,
+            keep_marks,
+        }
+    }
+
+    /// Hidden and deleted ranges stay apart where they meet, so a deleted
+    /// range never keeps the marks a hidden one beside it keeps; an overlap
+    /// between them goes to the earlier one.
+    #[test]
+    fn test_merge_excluded_joins_only_ranges_that_agree_on_marks() {
+        assert_eq!(
+            merge_excluded(vec![
+                excluded(0, 3, true),
+                excluded(2, 5, true),
+                excluded(5, 8, false),
+                excluded(6, 7, true),
+                excluded(7, 10, true),
+            ]),
+            vec![
+                excluded(0, 5, true),
+                excluded(5, 8, false),
+                excluded(8, 10, true)
+            ]
         );
     }
 
