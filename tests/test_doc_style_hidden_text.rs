@@ -407,3 +407,30 @@ fn test_doc_majority_resets_hidden_text_only_where_the_values_match() {
         true,
     );
 }
+
+/// A CP no paragraph's PAPX covers has no known paragraph style, so a
+/// relative `sprmCFVanish` there (`0x81`, [MS-DOC] §2.9.327) cannot be
+/// resolved: the run stays shown and the file says so, as when no paragraph
+/// style can be read at all. Taking "shown" as the style there hid the run.
+#[test]
+fn test_doc_relative_vanish_where_no_paragraph_covers_the_text_stays_visible_and_warns() {
+    let paras = [para("Gap flipped."), para("Secret styled")];
+    let tweaks = FibTweaks {
+        chpx_runs: 13,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    // The first PAPX FKP page (right after the two FIB pages) starts its
+    // paragraph 4 characters late: CPs 0..4 belong to no paragraph.
+    let gap = |wd: &mut Vec<u8>| {
+        let at = 2 * 512;
+        let fc0 = u32::from_le_bytes(wd[at..at + 4].try_into().unwrap());
+        wd[at..at + 4].copy_from_slice(&(fc0 + 2 * 4).to_le_bytes());
+    };
+    let doc = open_patched(&paras, &[1, 1], &style_sheet(&styles()), tweaks, gap);
+    let text = doc.plain_text();
+    assert!(text.contains("Gap flipped."), "a run of unknown style was hidden: {text:?}");
+    assert!(!text.contains("Secret"), "{text:?}");
+    let warnings = warnings(&doc);
+    assert!(warnings.iter().any(|w| w.contains("relative to its style")), "{warnings:?}");
+}

@@ -417,7 +417,7 @@ impl DocDocument {
         let char_styles = CharStyles::new(&styles, para_styles.as_deref());
         work_warnings.push_all(
             crate::options::DamageKind::Recovered,
-            hidden_text_warnings(&styles, &chpx_runs, char_styles),
+            hidden_text_warnings(&styles, &chpx_runs, &pieces, char_styles),
         );
 
         // Deleted revision-mark text (`sprmCFRMarkDel`) and hidden text
@@ -1249,7 +1249,7 @@ fn embedded_word_main_text<R: Read + Seek>(
         None
     };
     let char_styles = CharStyles::new(&styles, para_styles.as_deref());
-    for warning in hidden_text_warnings(&styles, &chpx_runs, char_styles) {
+    for warning in hidden_text_warnings(&styles, &chpx_runs, &pieces, char_styles) {
         notes.push(warning);
     }
     let excluded =
@@ -1287,6 +1287,7 @@ struct EmbeddedRead {
 fn hidden_text_warnings(
     styles: &[super::styles::StyleDef],
     runs: &[FkpRun],
+    pieces: &[Piece],
     char_styles: CharStyles,
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -1306,10 +1307,11 @@ fn hidden_text_warnings(
              value of its style"
         ));
     }
-    if !char_styles.resolves_relative_vanish() && super::chpx::has_relative_vanish(runs) {
+    if super::chpx::relative_vanish_unresolved(runs, pieces, char_styles) {
         out.push(
             "hidden text marked relative to its style could not be resolved, because the \
-             paragraph styles or the style sheet could not be read; that text is shown"
+             style sheet or the paragraph styles could not be read, or no paragraph covers it; \
+             that text is shown"
                 .to_string(),
         );
     }

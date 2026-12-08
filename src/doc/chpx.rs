@@ -358,6 +358,72 @@ pub(crate) fn resolve_chp_cp_runs(
     apply_style_vanish(apply_piece_prms(out, pieces), styles)
 }
 
+/// The hidden-text value of the styles beneath a run ([MS-DOC] §2.4.6.6): its
+/// paragraph style's, then its character style's over it. `None` when no
+/// paragraph style is known and no character style decides alone (its value
+/// would depend on the paragraph's).
+fn style_hidden_at(styles: &[StyleDef], para: Option<u16>, istd_char: Option<u16>) -> Option<bool> {
+    match (para, istd_char) {
+        (Some(para), istd_char) => {
+            let from_paragraph = style_vanish(styles, para, false);
+            Some(match istd_char {
+                Some(istd) => style_vanish(styles, istd, from_paragraph),
+                None => from_paragraph,
+            })
+        },
+        (None, Some(istd)) => {
+            let shown = style_vanish(styles, istd, false);
+            (shown == style_vanish(styles, istd, true)).then_some(shown)
+        },
+        (None, None) => None,
+    }
+}
+
+/// Whether some run's relative `sprmCFVanish` operand (`0x80`/`0x81`,
+/// [MS-DOC] §2.9.327) is left unresolved, and its run shown, because the
+/// style value beneath it is unknown: the style sheet or the paragraph styles
+/// could not be read, or no paragraph covers the run (a gap in the PAPX).
+pub(crate) fn relative_vanish_unresolved(
+    runs: &[FkpRun],
+    pieces: &[Piece],
+    styles: CharStyles,
+) -> bool {
+    if !has_relative_vanish(runs) {
+        return false;
+    }
+    if !styles.resolves_relative_vanish() {
+        return true;
+    }
+    // Every style value is known where no style hides; otherwise the
+    // paragraphs were read, and a run is unresolved only outside them.
+    let Some(paragraphs) = styles.paragraphs else {
+        return false;
+    };
+    if styles.styles.iter().all(|s| s.own_vanish.is_none()) {
+        return false;
+    }
+    let mut covered: Vec<(u32, u32)> = paragraphs
+        .iter()
+        .filter(|&&(a, b, _)| b > a)
+        .map(|&(a, b, _)| (a, b))
+        .collect();
+    covered.sort_unstable_by_key(|&(a, _)| a);
+    let covered = merge_ranges(covered);
+    let is_covered = |a: u32, b: u32| {
+        let after = covered.partition_point(|&(start, _)| start <= a);
+        after.checked_sub(1).is_some_and(|i| covered[i].1 >= b)
+    };
+    resolve_chp_cp_runs(runs, pieces, CharStyles::none())
+        .iter()
+        .any(|(a, b, props)| {
+            props
+                .vanish_operand
+                .is_some_and(super::sprm::is_relative_toggle)
+                && style_hidden_at(styles.styles, None, props.istd_char).is_none()
+                && !is_covered(*a, *b)
+        })
+}
+
 /// Resolve each run's hidden-text flag through the style sheet ([MS-DOC]
 /// §2.4.6.6): the paragraph style's value (with its `istdBase` chain), then
 /// the character style's (`sprmCIstd`) over it, then the run's own
@@ -391,16 +457,8 @@ fn apply_style_vanish(
         return set(runs, &|_| Some(false));
     }
     let Some(para_ranges) = styles.paragraphs else {
-        // The paragraph styles are unknown; a character style decides only
-        // when its value does not depend on the paragraph's.
-        return set(runs, &|props| {
-            let istd = props.istd_char?;
-            let (shown, hidden) = (
-                style_vanish(styles.styles, istd, false),
-                style_vanish(styles.styles, istd, true),
-            );
-            (shown == hidden).then_some(shown)
-        });
+        // The paragraph styles are unknown.
+        return set(runs, &|props| style_hidden_at(styles.styles, None, props.istd_char));
     };
     let mut paragraphs: Vec<(u32, u32, u16)> = para_ranges
         .iter()
@@ -425,7 +483,7 @@ fn apply_style_vanish(
         (cp < *end).then_some(value)
     }
 
-    let mut cache: HashMap<(Option<u16>, Option<u16>), bool> = HashMap::new();
+    let mut cache: HashMap<(Option<u16>, Option<u16>), Option<bool>> = HashMap::new();
     let mut out: Vec<(u32, u32, ChpProps)> = Vec::with_capacity(runs.len());
     for pair in bounds.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -435,14 +493,13 @@ fn apply_style_vanish(
             continue;
         }
         let mut props = run.cloned().unwrap_or_default();
-        let style_hidden = *cache.entry((para, props.istd_char)).or_insert_with(|| {
-            let from_paragraph = para.is_some_and(|istd| style_vanish(styles.styles, istd, false));
-            match props.istd_char {
-                Some(istd) => style_vanish(styles.styles, istd, from_paragraph),
-                None => from_paragraph,
-            }
-        });
-        props.vanish = resolve_vanish(props.vanish_operand, Some(style_hidden));
+        // A CP no paragraph covers (a gap in the PAPX) has no known
+        // paragraph style: as when none can be read, a relative operand there
+        // leaves its run shown (reported by `relative_vanish_unresolved`).
+        let style_hidden = *cache
+            .entry((para, props.istd_char))
+            .or_insert_with(|| style_hidden_at(styles.styles, para, props.istd_char));
+        props.vanish = resolve_vanish(props.vanish_operand, style_hidden);
         match out.last_mut() {
             Some(last) if last.1 == a && last.2 == props => last.1 = b,
             _ => out.push((a, b, props)),
