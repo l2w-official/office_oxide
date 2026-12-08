@@ -804,12 +804,6 @@ pub(crate) fn copied_text_notice() -> Option<String> {
     })
 }
 
-/// Whether the running conversion's copied-text budget has left anything
-/// out (see [`copied_text_notice`]); `false` outside a conversion's scope.
-pub(crate) fn copied_text_cut() -> bool {
-    COPIED_TEXT.with(|b| b.get().is_some_and(|budget| budget.cut()))
-}
-
 /// The bytes of a slide's own notes, comments and chart or SmartArt text
 /// one `.pptx` IR may copy out of the parts that hold them.
 pub(crate) fn max_slide_text_copy_bytes() -> usize {

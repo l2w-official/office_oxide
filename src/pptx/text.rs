@@ -127,7 +127,8 @@ impl PptxDocument {
             });
         }
         let mut entries = Vec::new();
-        collect_text_entries(&slide.shapes, &mut entries);
+        let mut incomplete = false;
+        collect_text_entries(&slide.shapes, &mut entries, &mut incomplete);
         entries.sort_by(|a, b| spatial_cmp(&a.0, &b.0));
 
         let head = entries
@@ -162,7 +163,12 @@ impl PptxDocument {
             tail.push_str(c.text.trim());
         }
 
-        Some(SlidePlainParts { head, copies, tail })
+        Some(SlidePlainParts {
+            head,
+            copies,
+            tail,
+            incomplete,
+        })
     }
 
     /// Which slides, and which layout and master copies on each, the
@@ -205,7 +211,7 @@ impl PptxDocument {
             let Some(slide) = self.slide_plain_parts(i) else {
                 break;
             };
-            let own = if crate::limits::copied_text_cut() {
+            let own = if slide.incomplete {
                 usize::MAX
             } else {
                 slide.own_chars().saturating_add(if i > 0 {
@@ -266,10 +272,11 @@ impl PptxDocument {
                 .slide_markdown_parts(i, &|copy| plan.keeps(i, copy))
                 .unwrap_or_default();
             // Its own Markdown and the blank line that sets it off from the
-            // slide before. A picture's link target or a frame's text the
-            // copied-text budget refused leaves the slide incomplete: it
-            // does not fit, and the Markdown ends there.
-            let own = if crate::limits::copied_text_cut() {
+            // slide before. A frame's text the copied-text budget refused
+            // leaves the slide incomplete: it does not fit, and the Markdown
+            // ends there. A link target refused does not: the picture or
+            // run is kept without it, and the budget's notice says so.
+            let own = if slide.incomplete {
                 usize::MAX
             } else {
                 slide.own_chars().saturating_add(if i > 0 { 2 } else { 0 })
@@ -359,7 +366,8 @@ impl PptxDocument {
         }
 
         let mut entries = Vec::new();
-        collect_markdown_entries(&slide.shapes, &mut entries);
+        let mut incomplete = false;
+        collect_markdown_entries(&slide.shapes, &mut entries, &mut incomplete);
         entries.sort_by(|a, b| spatial_cmp(&a.0, &b.0));
 
         for (_, md) in &entries {
@@ -401,7 +409,12 @@ impl PptxDocument {
             ));
         }
 
-        Some(SlideMarkdownParts { head, copies, tail })
+        Some(SlideMarkdownParts {
+            head,
+            copies,
+            tail,
+            incomplete,
+        })
     }
 }
 
@@ -417,6 +430,9 @@ struct SlideMarkdownParts {
     copies: Vec<Option<String>>,
     /// Its notes and comments, each block ended by a blank line.
     tail: String,
+    /// Whether a chart or SmartArt frame's text was refused by the
+    /// copied-text budget, leaving the slide's own Markdown incomplete.
+    incomplete: bool,
 }
 
 impl SlideMarkdownParts {
@@ -458,6 +474,9 @@ struct SlidePlainParts<'a> {
     copies: Vec<(String, &'a TextBody)>,
     /// Its notes and comments, each led by its separator.
     tail: String,
+    /// Whether a chart or SmartArt frame's text was refused by the
+    /// copied-text budget, leaving the slide's own text incomplete.
+    incomplete: bool,
 }
 
 impl SlidePlainParts<'_> {
@@ -585,7 +604,14 @@ fn spatial_cmp(a: &Option<ShapePosition>, b: &Option<ShapePosition>) -> std::cmp
 // ---------------------------------------------------------------------------
 
 /// Collect (position, plain_text) entries from shapes, recursing into groups.
-fn collect_text_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePosition>, String)>) {
+///
+/// `incomplete` is set when a chart or SmartArt frame's text is refused by
+/// the copied-text budget: the slide's own text is then not whole.
+fn collect_text_entries(
+    shapes: &[Shape],
+    entries: &mut Vec<(Option<ShapePosition>, String)>,
+    incomplete: &mut bool,
+) {
     for shape in shapes {
         match shape {
             Shape::AutoShape(auto) => {
@@ -608,7 +634,7 @@ fn collect_text_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePositio
                 }
             },
             Shape::Group(grp) => {
-                collect_text_entries(&grp.children, entries);
+                collect_text_entries(&grp.children, entries, incomplete);
             },
             Shape::GraphicFrame(gf) => match &gf.content {
                 GraphicContent::Table(tbl) => {
@@ -629,6 +655,7 @@ fn collect_text_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePositio
                         if crate::limits::charge_copied_text(super::shape::lines_cost(lines, 1)) {
                             lines.join("\n")
                         } else {
+                            *incomplete = true;
                             String::new()
                         };
                     if !text.is_empty() {
@@ -757,7 +784,16 @@ fn plain_text_from_table(table: &Table) -> String {
 // Markdown collection
 // ---------------------------------------------------------------------------
 
-fn collect_markdown_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePosition>, String)>) {
+/// Collect (position, Markdown) entries from shapes, recursing into groups.
+///
+/// `incomplete` is set when a chart or SmartArt frame's text is refused by
+/// the copied-text budget. A picture's link target refused is not: the
+/// picture is still named, by its description, without it.
+fn collect_markdown_entries(
+    shapes: &[Shape],
+    entries: &mut Vec<(Option<ShapePosition>, String)>,
+    incomplete: &mut bool,
+) {
     for shape in shapes {
         match shape {
             Shape::AutoShape(auto) => {
@@ -794,7 +830,7 @@ fn collect_markdown_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePos
                 }
             },
             Shape::Group(grp) => {
-                collect_markdown_entries(&grp.children, entries);
+                collect_markdown_entries(&grp.children, entries, incomplete);
             },
             Shape::GraphicFrame(gf) => match &gf.content {
                 GraphicContent::Table(tbl) => {
@@ -808,6 +844,7 @@ fn collect_markdown_entries(shapes: &[Shape], entries: &mut Vec<(Option<ShapePos
                         if crate::limits::charge_copied_text(super::shape::lines_cost(lines, 1)) {
                             lines.join("\n")
                         } else {
+                            *incomplete = true;
                             String::new()
                         };
                     if !md.is_empty() {
