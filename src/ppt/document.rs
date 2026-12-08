@@ -16,12 +16,13 @@ pub struct PptDocument {
     pub slides: Vec<SlideText>,
     /// Static text of the slide masters the slides show — text boxes and
     /// other non-placeholder shapes placed on a master, which PowerPoint
-    /// draws on every slide using it. Each distinct text appears once per
-    /// deck, not once per slide; masters every slide hides
-    /// (`SlideAtom.fMasterObjects` unset) contribute nothing, and master
-    /// placeholder prompts ("Click to edit Master title style") never do.
-    /// Every renderer appends it after the slides, under
-    /// [`crate::pptx::layout::MASTER_TEXT_SECTION_TITLE`].
+    /// draws on every slide using it — each distinct text once, in first-use
+    /// order. Masters every slide hides (`SlideAtom.fMasterObjects` unset)
+    /// contribute nothing, and master placeholder prompts ("Click to edit
+    /// Master title style") never do. Each slide that shows a master already
+    /// carries that master's text in its own `text_runs`, after its own
+    /// text, and every renderer emits it there; this list is the deck-wide
+    /// summary of it, never a slide of its own.
     pub master_text: Vec<TextRun>,
     /// The `Pictures` stream, decoded into `images` on first request —
     /// see `DocDocument::data_stream` for why.
@@ -198,17 +199,6 @@ impl PptDocument {
                 }
             }
         }
-        if !self.master_text.is_empty() {
-            if !self.slides.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE);
-            out.push('\n');
-            for run in &self.master_text {
-                out.push_str(&run.text.replace(['\r', '\u{b}'], "\n"));
-                out.push('\n');
-            }
-        }
         out
     }
 
@@ -236,18 +226,6 @@ impl PptDocument {
                         out.push_str("\n\n");
                     },
                 }
-            }
-        }
-        if !self.master_text.is_empty() {
-            if !self.slides.is_empty() {
-                out.push('\n');
-            }
-            out.push_str("## ");
-            out.push_str(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE);
-            out.push_str("\n\n");
-            for run in &self.master_text {
-                out.push_str(&markdown_run_text(&run.text));
-                out.push_str("\n\n");
             }
         }
         out
