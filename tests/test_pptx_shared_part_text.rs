@@ -206,10 +206,14 @@ fn test_ir_charges_every_frames_copy_of_chart_text() {
         "{:?}",
         ir.metadata.warnings
     );
-    // 100 frames of about 1,000 characters is 100,000; the budget allows a fifth.
+    // 100 frames of about 1,000 characters is 100,000; the budget allows a
+    // fifth. The frames' text is the slide's own: a slide whose own text
+    // does not fit is cut whole, as plain text cuts it, never kept with
+    // some of its frames.
     let kept = ir_text_chars(&ir);
     assert!(kept <= 20_000, "{kept} characters kept");
-    assert!(kept >= 1_000, "the first copies fit the budget: {kept}");
+    assert!(ir.sections.is_empty(), "{:#?}", ir.sections);
+    assert!(!doc.plain_text().contains("vvvvvvvv"), "plain text keeps what the IR cut");
 }
 
 #[test]

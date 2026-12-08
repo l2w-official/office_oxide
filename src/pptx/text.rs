@@ -70,17 +70,16 @@ impl PptxDocument {
         // Notes shared by many slides are printed with each (see
         // `crate::limits`), so the slides' text is charged to the budget,
         // as are the layout and master copies (see `static_copy_plan`).
-        let plan = self.static_copy_plan();
-        for i in 0..plan.slides() {
-            let Some(slide) = self.slide_plain_parts(i) else {
-                continue;
-            };
-            let text = slide.join(plan.kept(i));
+        // Each slide's text is read once, for the plan and for the output.
+        let (slides, plan) = self.plan_slides();
+        for (slide, kept) in slides.iter().zip(&plan.kept) {
+            let text = slide.join(kept);
             if !text.is_empty() {
                 parts.push(text);
             }
         }
-        parts.extend(plan.notice());
+        let notice = plan.notice();
+        parts.extend(notice.clone());
         // The parts that could not be read, charged to the budget before
         // the budget's own notice is read.
         let unreadable = crate::core::unreadable::report_lines(
@@ -92,9 +91,10 @@ impl PptxDocument {
         }
         // Chart and SmartArt text is shared by the frames that name it and
         // copied into the output once per frame; past the copied-text budget
-        // a frame's text is left out.
-        parts.extend(crate::limits::copied_text_notice());
-        parts.join("\n\n---\n\n")
+        // a frame's text is left out, and its slide with it (see
+        // `plan_slides`). Both notices name the same budget: one is given.
+        parts.extend(crate::limits::copied_text_notice().filter(|n| Some(n) != notice.as_ref()));
+        parts.join(SLIDE_SEPARATOR)
     }
 
     /// Extract plain text from a single slide by index.
@@ -174,11 +174,27 @@ impl PptxDocument {
         // Chart and SmartArt text read here is charged to a budget of its
         // own, not to the caller's copies.
         let _text_scope = crate::limits::begin_copied_text_budget();
+        self.plan_slides().1
+    }
+
+    /// [`Self::static_copy_plan`] within the copied-text budget the caller
+    /// has begun, with the plain text of each slide it read: every slide it
+    /// keeps, and the first it cuts.
+    ///
+    /// A slide's own text is its shapes' (chart and SmartArt frames'
+    /// included), its notes' and its comments'. It is charged with the
+    /// separator that sets it off from the slide before, which the output
+    /// holds too. Chart and SmartArt text is shared by the frames that name
+    /// it and charged to the copied-text budget as it is read; a frame whose
+    /// text that budget refuses leaves its slide's own text incomplete, so
+    /// that slide does not fit and the deck ends there.
+    fn plan_slides(&self) -> (Vec<SlidePlainParts<'_>>, StaticCopyPlan) {
         // The cost of a copy of each body, by its address: a layout's or
         // master's body is copied onto many slides and converted once.
         let mut costs: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut budget = crate::limits::TextBudget::new();
         let mut slides = Vec::new();
+        let mut parts = Vec::new();
         let mut own_total = 0usize;
         for i in 0..self.slides.len() {
             // The slides past the first whose own text does not fit are cut
@@ -187,10 +203,18 @@ impl PptxDocument {
                 break;
             }
             let Some(slide) = self.slide_plain_parts(i) else {
-                slides.push((0, Vec::new()));
-                continue;
+                break;
             };
-            own_total = own_total.saturating_add(slide.own_chars());
+            let own = if crate::limits::copied_text_cut() {
+                usize::MAX
+            } else {
+                slide.own_chars().saturating_add(if i > 0 {
+                    SLIDE_SEPARATOR.chars().count()
+                } else {
+                    0
+                })
+            };
+            own_total = own_total.saturating_add(own);
             let copies = slide
                 .copies
                 .iter()
@@ -202,24 +226,15 @@ impl PptxDocument {
                     )
                 })
                 .collect();
-            slides.push((slide.own_chars(), copies));
+            slides.push((own, copies));
+            parts.push(slide);
         }
         let kept = allot(&mut budget, &slides);
-        let copied = kept
-            .iter()
-            .zip(&slides)
-            .flat_map(|(kept, (_, costs))| {
-                kept.iter()
-                    .zip(costs)
-                    .filter(|(keep, _)| **keep)
-                    .map(|(_, cost)| cost.unwrap_or(0))
-            })
-            .fold(0usize, usize::saturating_add);
-        StaticCopyPlan {
+        let plan = StaticCopyPlan {
             notice: budget.cut().then(|| budget.notice()),
             kept,
-            copied,
-        }
+        };
+        (parts, plan)
     }
 
     /// Convert the entire presentation to markdown.
@@ -250,7 +265,16 @@ impl PptxDocument {
             let slide = self
                 .slide_markdown_parts(i, &|copy| plan.keeps(i, copy))
                 .unwrap_or_default();
-            own_total = own_total.saturating_add(slide.own_chars());
+            // Its own Markdown and the blank line that sets it off from the
+            // slide before. A picture's link target or a frame's text the
+            // copied-text budget refused leaves the slide incomplete: it
+            // does not fit, and the Markdown ends there.
+            let own = if crate::limits::copied_text_cut() {
+                usize::MAX
+            } else {
+                slide.own_chars().saturating_add(if i > 0 { 2 } else { 0 })
+            };
+            own_total = own_total.saturating_add(own);
             let copies = slide
                 .copies
                 .iter()
@@ -264,18 +288,18 @@ impl PptxDocument {
                     })
                 })
                 .collect();
-            costs.push((slide.own_chars(), copies));
+            costs.push((own, copies));
             slides.push(slide);
         }
         let kept = allot(&mut budget, &costs);
         for (slide, kept) in slides.iter().zip(&kept) {
             parts.push(slide.join(kept));
         }
-        // One notice for either cut: both name the same budget.
-        parts.extend(
-            plan.notice()
-                .or_else(|| budget.cut().then(|| budget.notice())),
-        );
+        // One notice for any cut: they all name the same budget.
+        let notice = plan
+            .notice()
+            .or_else(|| budget.cut().then(|| budget.notice()));
+        parts.extend(notice.clone());
         // The parts that could not be read, as in plain_text().
         let unreadable = crate::core::unreadable::report_lines(
             &self.unreadable_text_warnings(),
@@ -286,7 +310,7 @@ impl PptxDocument {
         }
         // A picture's link target is copied into the output once per picture;
         // past the copied-text budget the picture is named without it.
-        parts.extend(crate::limits::copied_text_notice());
+        parts.extend(crate::limits::copied_text_notice().filter(|n| Some(n) != notice.as_ref()));
         parts.join("\n\n")
     }
 
@@ -420,6 +444,9 @@ impl SlideMarkdownParts {
     }
 }
 
+/// What sets one slide's plain text off from the next.
+const SLIDE_SEPARATOR: &str = "\n\n---\n\n";
+
 /// A slide's plain text in parts (see `PptxDocument::slide_plain_parts`).
 #[derive(Debug, Default)]
 struct SlidePlainParts<'a> {
@@ -513,8 +540,6 @@ fn static_copy_cost(text: &str, body: &TextBody) -> usize {
 pub(crate) struct StaticCopyPlan {
     /// Per slide kept: whether each body of `slide_static_bodies` is.
     kept: Vec<Vec<bool>>,
-    /// What the copies kept cost the budget together.
-    copied: usize,
     /// The truncation notice, when a slide or a copy was left out.
     notice: Option<String>,
 }
@@ -534,12 +559,6 @@ impl StaticCopyPlan {
     /// Whether slide `slide` carries its `copy`th layout or master body.
     pub(crate) fn keeps(&self, slide: usize, copy: usize) -> bool {
         self.kept(slide).get(copy).copied().unwrap_or(false)
-    }
-
-    /// What the copies kept cost the text budget together, at the size of
-    /// their converted form.
-    pub(crate) fn copied_chars(&self) -> usize {
-        self.copied
     }
 
     /// The truncation notice, when anything was left out.

@@ -319,8 +319,9 @@ fn text_limit_for_input(limit: usize, input: Option<u64>) -> usize {
 /// (pictures copied into one IR: half, 512 MiB; the pictures a sheet-by-sheet
 /// run copies in all: four times; a compressed metafile inflated: a quarter;
 /// the empty cells padding a sparse sheet: a 64th, in cells; the IR's padding:
-/// half, a whole sheet's: all; what a writer builds: half), so that lowering
-/// the one number lowers them together.
+/// half, a whole sheet's: all; what a writer builds: half; a `.pptx` slide's
+/// notes, comments and chart text copied into one IR: a quarter), so that
+/// lowering the one number lowers them together.
 ///
 /// **This is a scale, not a ceiling on the process's memory.** Those bounds
 /// apply to different things and a conversion can spend several of them (and
@@ -803,19 +804,82 @@ pub(crate) fn copied_text_notice() -> Option<String> {
     })
 }
 
-/// As [`charge_copied_text`], but a copy that does not fit is left out
-/// without spending the rest of the budget (see [`TextBudget::charge_if_fits`]):
-/// for copies the caller can leave out one at a time, so one oversized copy
-/// does not cost every later one.
-pub(crate) fn charge_copied_text_if_fits(chars: usize) -> bool {
-    COPIED_TEXT.with(|b| match b.get() {
+/// Whether the running conversion's copied-text budget has left anything
+/// out (see [`copied_text_notice`]); `false` outside a conversion's scope.
+pub(crate) fn copied_text_cut() -> bool {
+    COPIED_TEXT.with(|b| b.get().is_some_and(|budget| budget.cut()))
+}
+
+/// The bytes of a slide's own notes, comments and chart or SmartArt text
+/// one `.pptx` IR may copy out of the parts that hold them.
+pub(crate) fn max_slide_text_copy_bytes() -> usize {
+    derive::slide_text_copy_bytes(max_memory_bytes())
+}
+
+thread_local! {
+    /// What the running `.pptx` IR conversion may still copy of the slides'
+    /// own text out of shared parts; `None` outside a conversion's scope.
+    static SLIDE_TEXT_COPIES: std::cell::Cell<Option<TextBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A conversion's allowance for the slides' own text it copies, alive while
+/// the guard is; see [`ImageBudgetScope`].
+#[must_use = "the allowance ends when the guard is dropped"]
+pub(crate) struct SlideTextCopiesScope {
+    previous: Option<TextBudget>,
+}
+
+impl Drop for SlideTextCopiesScope {
+    fn drop(&mut self) {
+        let _ = SLIDE_TEXT_COPIES.try_with(|b| b.set(self.previous));
+    }
+}
+
+/// Start a conversion's allowance for the slides' own text it copies
+/// ([`max_slide_text_copy_bytes`]).
+///
+/// The text budget decides which slides are kept, on their text; a slide's
+/// notes, comments and chart or SmartArt text are its own, kept whenever the
+/// slide is. Each slide's copy of them in the IR also carries what the text
+/// does not show (formatting, link targets, structure), and a part shared
+/// by many slides is copied once for each, so the IR's copies are bounded
+/// in bytes as well, by the memory budget rather than the text budget: a
+/// copy is never refused for a text the text budget has kept.
+pub(crate) fn begin_slide_text_copies() -> SlideTextCopiesScope {
+    let budget = TextBudget::with_limit(max_slide_text_copy_bytes());
+    let previous = SLIDE_TEXT_COPIES.with(|b| b.replace(Some(budget)));
+    SlideTextCopiesScope { previous }
+}
+
+/// Charge a copy of `bytes` of a slide's own text against the running
+/// conversion's allowance, when it fits; one that does not is left out
+/// alone. Outside a conversion's scope each copy is held to the allowance on
+/// its own.
+pub(crate) fn charge_slide_text_copy(bytes: usize) -> bool {
+    SLIDE_TEXT_COPIES.with(|b| match b.get() {
         Some(mut budget) => {
-            let ok = budget.charge_if_fits(chars);
+            let ok = budget.charge_if_fits(bytes);
             b.set(Some(budget));
             ok
         },
-        None => chars <= max_text_chars(),
+        None => bytes <= max_slide_text_copy_bytes(),
     })
+}
+
+/// The line to report when a copy of a slide's own text was left out, or
+/// `None` when the allowance held.
+pub(crate) fn slide_text_copies_notice() -> Option<String> {
+    SLIDE_TEXT_COPIES
+        .with(|b| b.get())
+        .is_some_and(|budget| budget.cut())
+        .then(|| {
+            format!(
+                "[some speaker notes, comments or chart text left off their slides: their \
+                 copies exceed the {} byte budget (office_oxide::limits::set_max_memory_bytes)]",
+                max_slide_text_copy_bytes()
+            )
+        })
 }
 
 /// Charge `bytes` of image data against the running conversion's budget.
@@ -1168,6 +1232,7 @@ mod tests {
             assert_eq!(d.inflated_image_bytes, max_inflated_image_bytes());
             assert_eq!(d.write_bytes, max_write_bytes());
             assert_eq!(d.write_sheets, max_write_sheets());
+            assert_eq!(d.slide_text_copy_bytes, max_slide_text_copy_bytes());
             assert_eq!(d.embedded_bytes, max_embedded_bytes());
             assert_eq!(d.inflate_ratio_floor_bytes, inflate_ratio_floor());
         }
@@ -1778,6 +1843,9 @@ mod derive {
     pub(super) fn write_bytes(memory_bytes: u64) -> u64 {
         memory_bytes / 2
     }
+    pub(super) fn slide_text_copy_bytes(memory_bytes: u64) -> usize {
+        to_usize(memory_bytes / 4)
+    }
 }
 
 /// The bounds that follow from a [`Limits`] value: what lowering
@@ -1817,6 +1885,11 @@ pub struct DerivedLimits {
     /// The most worksheets an IR written as `.xlsx` may hold.
     #[serde(serialize_with = "serialize_count")]
     pub write_sheets: usize,
+    /// Bytes of a slide's notes, comments and chart or SmartArt text one
+    /// `.pptx` IR may copy out of the parts that hold them, each copy at its
+    /// serialized size (`memory_bytes / 4`).
+    #[serde(serialize_with = "serialize_count")]
+    pub slide_text_copy_bytes: usize,
     /// Bytes all the packages embedded in one document may take together
     /// (`package_bytes / 4`); they also share its `text_chars`.
     pub embedded_bytes: u64,
@@ -1855,6 +1928,7 @@ impl Limits {
             inflated_image_bytes: derive::inflated_image_bytes(m),
             write_bytes: derive::write_bytes(m),
             write_sheets: DEFAULT_MAX_WRITE_SHEETS,
+            slide_text_copy_bytes: derive::slide_text_copy_bytes(m),
             embedded_bytes: derive::embedded_bytes(self.package_bytes),
             inflate_ratio_floor_bytes: derive::inflate_ratio_floor(self.part_bytes),
         }

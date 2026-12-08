@@ -330,10 +330,10 @@ fn test_pptx_pictures_sharing_one_image_stop_copying_at_the_budget() {
 }
 
 /// Notes whose size is almost all link target, not visible text: the
-/// per-slide copies are charged by what they hold, not by what they show. The
-/// one shared conversion, whose link target is itself a copy of the
-/// relationship's text, is charged to the same budget, so one slide's notes fit
-/// where two copies of the notes alone would.
+/// per-slide copies are charged by what they hold, not by what they show, to
+/// the memory budget's allowance for the slides' own text copied into the IR
+/// (a quarter of it). The text budget keeps every slide and its notes, as
+/// plain text does; the allowance holds one copy of these notes, not two.
 #[test]
 fn test_pptx_shared_notes_made_of_link_targets_stay_bounded() {
     let _limits = limits();
@@ -394,6 +394,14 @@ fn test_pptx_shared_notes_made_of_link_targets_stay_bounded() {
         .count();
     assert_eq!(with_notes, 1, "copies are charged by what they hold, not by their visible text");
     assert!(ir.metadata.text_truncated);
+    assert!(
+        ir.metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("speaker notes") && w.contains("set_max_memory_bytes")),
+        "{:?}",
+        ir.metadata.warnings
+    );
 }
 
 /// An OLE object's preview picture is a picture: frames that share one image

@@ -74,6 +74,12 @@ fn deck(own: &[&str]) -> Vec<u8> {
 /// As [`deck`], with each slide's shape tree given whole, and every slide
 /// related to one shared notes part holding `notes` when there is one.
 fn deck_of(slides: &[String], notes: Option<&str>) -> Vec<u8> {
+    deck_with(slides, notes, None)
+}
+
+/// As [`deck_of`], with one legacy comment on the first slide when there is
+/// one.
+fn deck_with(slides: &[String], notes: Option<&str>, comment: Option<&str>) -> Vec<u8> {
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut overrides = String::new();
     let mut part = |name: &str, ct: &str, data: Vec<u8>| {
@@ -102,6 +108,16 @@ fn deck_of(slides: &[String], notes: Option<&str>) -> Vec<u8> {
             "notesSlide+xml",
             format!(
                 r#"<?xml version="1.0"?><p:notes {NS}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>{notes}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
+            )
+            .into_bytes(),
+        );
+    }
+    if let Some(comment) = comment {
+        part(
+            "ppt/comments/comment1.xml",
+            "comments+xml",
+            format!(
+                r#"<?xml version="1.0"?><p:cmLst {NS}><p:cm authorId="0" idx="1"><p:pos x="0" y="0"/><p:text>{comment}</p:text></p:cm></p:cmLst>"#
             )
             .into_bytes(),
         );
@@ -136,6 +152,9 @@ fn deck_of(slides: &[String], notes: Option<&str>) -> Vec<u8> {
             vec![("rIdLay".into(), "slideLayout", "../slideLayouts/slideLayout1.xml".into())];
         if notes.is_some() {
             slide_rels.push(("rIdN".into(), "notesSlide", "../notesSlides/notesSlide1.xml".into()));
+        }
+        if n == 1 && comment.is_some() {
+            slide_rels.push(("rIdC".into(), "comments", "../comments/comment1.xml".into()));
         }
         parts.push((format!("ppt/slides/_rels/slide{n}.xml.rels"), rels(&slide_rels)));
     }
@@ -326,29 +345,116 @@ fn test_pptx_ir_cuts_the_slides_plain_text_cuts() {
     assert!(ir.metadata.text_truncated);
 }
 
-/// Every copy in the IR — layout and master text, shared notes — is charged
-/// to one budget: their converted size together stays within the limit.
+/// The IR's layout and master copies are the ones the plan keeps, charged
+/// to what the slides' own text leaves; the notes are the slides' own, kept
+/// on every slide kept however large their converted form.
 #[test]
-fn test_pptx_ir_copies_share_one_budget() {
+fn test_pptx_ir_copies_fit_what_the_slides_own_text_leaves() {
     let mut limits = LimitScope::new();
     let copy_cost = master_copy_cost();
     let notes = "n".repeat(50);
-    // Both slides' own text in plain text, each with its notes, and both
-    // copies of the master's text.
+    // Both slides' own text in plain text, each with its notes, the
+    // separator between them, and one copy of the master's text.
     let own = ("S1".len() + 2) + "\n\n[Notes]\n".len() + notes.len();
-    let limit = 2 * own + 2 * copy_cost;
+    let limit = 2 * own + "\n\n---\n\n".len() + copy_cost;
     limits.set(max_text_chars, set_max_text_chars, limit);
     let doc = open(deck_of(&[text_sp("S1"), text_sp("S2")], Some(&notes)));
     let ir = doc.to_ir();
+    assert_eq!(ir.sections.len(), 2);
+    assert!(ir.sections.iter().all(|s| s.speaker_notes.is_some()), "{:#?}", ir.sections);
     let copied: usize = ir
         .sections
         .iter()
-        .map(|s| {
-            serde_json::to_vec(&s.elements[1..]).unwrap().len() - 2
-                + s.speaker_notes
-                    .as_ref()
-                    .map_or(0, |n| serde_json::to_vec(n).unwrap().len())
-        })
+        .filter(|s| s.elements.len() > 1)
+        .map(|s| serde_json::to_vec(&s.elements[1..]).unwrap().len())
         .sum();
-    assert!(copied <= limit, "the IR copied {copied} characters under a {limit} budget");
+    assert_eq!(copied, copy_cost, "one copy of the master's text fits, not two");
+    assert_eq!(doc.plain_text().matches(MASTER_STATIC).count(), 1);
+}
+
+/// A layout or master copy the plan keeps is charged after the slides' own
+/// text, so it never takes the slide's notes, comments or chart text out of
+/// the IR that plain text keeps. The IR charged the plan's copies first, to
+/// the budget its notes, comments and frame text were charged to as well,
+/// at their larger converted size: the copy pushed them out.
+#[test]
+fn test_pptx_ir_keeps_the_notes_a_master_copy_would_have_displaced() {
+    let mut limits = LimitScope::new();
+    let copy_cost = master_copy_cost();
+    let notes = "n".repeat(300);
+    let own = ("S1".len() + 2) + "\n\n[Notes]\n".len() + notes.len();
+    limits.set(max_text_chars, set_max_text_chars, own + copy_cost);
+    let doc = open(deck_of(&[text_sp("S1")], Some(&notes)));
+    let plain = doc.plain_text();
+    assert!(plain.contains(&notes) && plain.contains(MASTER_STATIC), "{plain:?}");
+    let ir = doc.to_ir();
+    assert!(
+        ir.sections[0].speaker_notes.is_some(),
+        "the IR dropped the notes plain text kept"
+    );
+    assert!(ir.plain_text().contains(MASTER_STATIC));
+    assert!(!ir.metadata.text_truncated, "{:?}", ir.metadata.warnings);
+}
+
+/// As for notes, a slide's comments and its chart or SmartArt frame text
+/// are its own: the IR keeps them beside the master copy plain text keeps.
+#[test]
+fn test_pptx_ir_keeps_comments_and_frame_text_beside_a_master_copy() {
+    let mut limits = LimitScope::new();
+    let copy_cost = master_copy_cost();
+    let words = "w".repeat(200);
+    let comment = "c".repeat(200);
+    let frame = format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="F"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="900"/><a:ext cx="10" cy="10"/></p:xfrm><a:graphic><a:graphicData uri="urn:example:frame"><a:p><a:r><a:t>{words}</a:t></a:r></a:p></a:graphicData></a:graphic></p:graphicFrame>"#
+    );
+    let bytes = deck_with(&[text_sp("S1") + &frame], None, Some(&comment));
+    let own = ("S1".len() + 2) + (words.len() + 2) + "\n\nComment: ".len() + comment.len();
+    limits.set(max_text_chars, set_max_text_chars, own + copy_cost);
+    let doc = open(bytes);
+    let plain = doc.plain_text();
+    assert!(
+        plain.contains(&words) && plain.contains(&comment) && plain.contains(MASTER_STATIC),
+        "{plain:?}"
+    );
+    let ir = doc.to_ir();
+    let json = serde_json::to_string(&ir.sections).unwrap();
+    assert!(json.contains(&words), "the IR dropped the frame text plain text kept");
+    assert!(json.contains(&comment), "the IR dropped the comment plain text kept");
+    assert!(json.contains(MASTER_STATIC));
+}
+
+/// Under budgets from nothing to a few copies, every rendering of a few
+/// small decks keeps the same slides, and none runs past the budget by more
+/// than its notice.
+#[test]
+fn test_pptx_small_budgets_keep_the_same_slides_in_every_rendering() {
+    let mut limits = LimitScope::new();
+    for limit in [0usize, 1, 2, 3, 4, 5, 6, 8, 10, 50, 200, 400, 1000] {
+        limits.set(max_text_chars, set_max_text_chars, limit);
+        for d in [
+            deck(&[]),
+            deck(&["A"]),
+            deck(&["", "", "A"]),
+            deck(&["S1", "S2", "S3"]),
+        ] {
+            let doc = open(d);
+            let (plain, md, ir) = (doc.plain_text(), doc.to_markdown(), doc.to_ir());
+            let slides = md.matches("## Slide ").count();
+            assert!(
+                slides == ir.sections.len()
+                    || (slides < ir.sections.len() && md.contains("set_max_text_chars")),
+                "{limit}: markdown {md:?}, IR {} slides",
+                ir.sections.len()
+            );
+            // The notice, and what sets it off: seven characters in plain
+            // text, two in Markdown.
+            let notice = |text: &str, sep: usize| {
+                text.lines()
+                    .find(|l| l.contains("set_max_text_chars"))
+                    .map_or(0, |l| l.chars().count() + sep)
+            };
+            assert!(plain.chars().count() <= limit + notice(&plain, 7), "{limit}: {plain:?}");
+            assert!(md.chars().count() <= limit + notice(&md, 2), "{limit}: {md:?}");
+        }
+    }
 }
