@@ -2,18 +2,19 @@
 //!
 //! Text placed directly on a layout or master — outside any placeholder,
 //! e.g. a company-name footer or boilerplate — is drawn on every slide
-//! that uses it (unless the slide or layout hides the master's shapes,
-//! `showMasterSp="0"`), but it belongs to no single slide.
+//! that uses it, unless the slide or its layout hides the master's shapes
+//! (`showMasterSp="0"`, ECMA-376 Part 1 §19.3.1.38 for `<p:sld>`, and the
+//! same attribute of `<p:sldLayout>`).
 //!
-//! It is surfaced **once per document**, not once per slide: after the
-//! slides, [`PptxDocument::plain_text`], [`PptxDocument::to_markdown`] and
-//! the IR (and so HTML) carry a trailing section titled
-//! "Slide Master" ([the title constant](crate::pptx::layout::MASTER_TEXT_SECTION_TITLE)) holding the static text of every layout
-//! and master at least one slide shows, each distinct text once
-//! ([`PptxDocument::master_static_text`]). Repeating it on every slide
-//! would multiply one footer by the slide count; leaving it out (the
-//! python-pptx default) loses text that is visibly on the slides and that
-//! Apache POI/Tika extract. Legacy `.ppt` decks get the same section.
+//! It is part of **each slide that shows it**: [`PptxDocument::plain_text`],
+//! [`PptxDocument::to_markdown`], the per-slide renderings and the IR (and
+//! so HTML) carry it in that slide, after the slide's own text, each
+//! distinct text once per slide ([`PptxDocument::static_text_for_slide`]).
+//! The deck keeps exactly one section per slide, so section `n` is slide
+//! `n`. Leaving the text out (the python-pptx default) loses text that is
+//! visibly on the slides and that Apache POI/Tika extract.
+//! [`PptxDocument::master_static_text`] is the deck-wide summary: each
+//! distinct text once.
 //!
 //! Placeholders are never static text: on a layout or master they hold
 //! PowerPoint's prompts ("Click to edit Master title style"), which no
@@ -23,10 +24,13 @@
 use super::shape::{Shape, TextBody, TextContent};
 use super::{PptxDocument, slide::extract_plain_text_from_body};
 
-/// Title of the trailing section that carries a deck's master and layout
-/// static text, once per document — on every surface (`plain_text`,
-/// `to_markdown`, the IR and everything rendered from it) and for both
-/// `.pptx` and `.ppt`.
+/// Title of the trailing section that used to carry a deck's master and
+/// layout static text, once per document.
+#[deprecated(
+    since = "0.1.17",
+    note = "a .pptx no longer has a trailing master section: master and layout static text is \
+            part of each slide that shows it (see `PptxDocument::static_text_for_slide`)"
+)]
 pub const MASTER_TEXT_SECTION_TITLE: &str = "Slide Master";
 
 /// A slide layout (`ppt/slideLayouts/slideLayoutN.xml`).
@@ -63,33 +67,37 @@ impl PptxDocument {
     /// `showMasterSp`. Placeholders are excluded: on a layout or master
     /// they hold prompt text ("Click to edit…"), and the slide's own
     /// placeholders replace them.
+    /// A text on both the layout and the master is returned once. This is
+    /// the static text every rendering of the slide carries, after the
+    /// slide's own text.
     pub fn static_text_for_slide(&self, index: usize) -> Vec<String> {
-        self.static_bodies_for_slide(index)
+        self.slide_static_bodies(index)
             .into_iter()
             .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// [`Self::static_text_for_slide`] with each text's body, for renderers
+    /// that keep its paragraphs and formatting.
+    pub(crate) fn slide_static_bodies(&self, index: usize) -> Vec<(&TextBody, String)> {
+        let mut seen = std::collections::HashSet::new();
+        self.static_bodies_for_slide(index)
+            .into_iter()
+            .filter(|(_, text)| seen.insert(text.clone()))
             .collect()
     }
 
     /// The static layout and master text of the whole deck: every text
     /// [`Self::static_text_for_slide`] returns for any slide, each distinct
-    /// text once, in first-use order. This is what the trailing
-    /// [`MASTER_TEXT_SECTION_TITLE`] section of every rendering holds.
+    /// text once, in first-use order. No rendering carries this list as a
+    /// section; each slide carries its own share of it.
     pub fn master_static_text(&self) -> Vec<String> {
-        self.master_static_bodies()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect()
-    }
-
-    /// [`Self::master_static_text`] with each text's body, for renderers
-    /// that keep its paragraphs and formatting.
-    pub(crate) fn master_static_bodies(&self) -> Vec<(&TextBody, String)> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for index in 0..self.slides.len() {
-            for (body, text) in self.static_bodies_for_slide(index) {
+            for (_, text) in self.static_bodies_for_slide(index) {
                 if seen.insert(text.clone()) {
-                    out.push((body, text));
+                    out.push(text);
                 }
             }
         }

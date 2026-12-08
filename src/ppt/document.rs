@@ -202,6 +202,8 @@ impl PptDocument {
             if !self.slides.is_empty() {
                 out.push('\n');
             }
+            // A legacy .ppt still carries the trailing master section.
+            #[allow(deprecated)]
             out.push_str(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE);
             out.push('\n');
             for run in &self.master_text {
@@ -243,6 +245,8 @@ impl PptDocument {
                 out.push('\n');
             }
             out.push_str("## ");
+            // A legacy .ppt still carries the trailing master section.
+            #[allow(deprecated)]
             out.push_str(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE);
             out.push_str("\n\n");
             for run in &self.master_text {

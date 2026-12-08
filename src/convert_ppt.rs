@@ -507,6 +507,8 @@ pub(crate) fn ppt_to_ir(doc: &crate::ppt::PptDocument) -> DocumentIR {
             push_run_paragraphs(run, &mut elements);
         }
         if !elements.is_empty() {
+            // A legacy .ppt still carries the trailing master section.
+            #[allow(deprecated)]
             sections.push(Section {
                 title: Some(crate::pptx::layout::MASTER_TEXT_SECTION_TITLE.to_string()),
                 elements,
