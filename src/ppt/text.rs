@@ -90,6 +90,37 @@ pub struct TextRun {
     pub link_ranges: Vec<LinkRange>,
 }
 
+impl TextRun {
+    /// Whether this is a notes page's header, footer or date, drawn from the
+    /// Notes Master's `NotesHeadersFootersContainer` ([MS-PPT]): printed
+    /// furniture of the notes page, unlike the presenter's own notes, so every
+    /// text surface shows it.
+    pub(crate) fn is_notes_page_furniture(&self) -> bool {
+        self.text_type == TextType::Notes
+            && matches!(self.placeholder_role.as_deref(), Some("hdr" | "ftr" | "dt"))
+    }
+
+    /// What one more copy of this run costs the text budget: its text, and
+    /// the formatting and link records copied with it.
+    fn copy_cost(&self) -> usize {
+        self.text.len()
+            + self.hyperlink.as_ref().map_or(0, String::len)
+            + self.placeholder_role.as_ref().map_or(0, String::len)
+            + self.char_formats.len() * std::mem::size_of::<CharFormatSpan>()
+            + self.para_formats.len() * std::mem::size_of::<ParaFormatSpan>()
+            + self
+                .link_ranges
+                .iter()
+                .map(|l| std::mem::size_of::<LinkRange>() + l.url.len())
+                .sum::<usize>()
+    }
+}
+
+/// What copies of `runs` cost the text budget (see [`TextRun::copy_cost`]).
+fn copy_cost(runs: &[TextRun]) -> usize {
+    runs.iter().map(TextRun::copy_cost).sum()
+}
+
 /// A hyperlink over `[start, end)` (`char` indices) of a run's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRange {
@@ -438,6 +469,22 @@ fn extract_slides_via_persist(
         .map(|hf| shown_slide_header_footer_texts(&hf))
         .unwrap_or_default();
 
+    // The notes pages' header, footer and date, printed on each notes page
+    // that shows its Notes Master's objects ([MS-PPT]
+    // `NotesHeadersFootersContainer`, `NotesAtom.slideFlags.fMasterObjects`).
+    let notes_furniture: Vec<TextRun> =
+        find_child(&doc_children, RT_HEADER_FOOTER, HF_INSTANCE_NOTES)
+            .map(|hf| shown_header_footer_parts(&hf, true))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(role, text)| TextRun {
+                text_type: TextType::Notes,
+                text,
+                placeholder_role: Some(role.to_string()),
+                ..Default::default()
+            })
+            .collect();
+
     let fonts = font_collection(&doc_children);
 
     let mut slides = Vec::new();
@@ -502,6 +549,9 @@ fn extract_slides_via_persist(
             downrev_budget,
             &claims,
         );
+        // The slide's own text is read; what is copied onto it below (the
+        // header/footer, the master's text) never costs the slide that text.
+        let own_text_fits = !text_budget.exhausted();
         let hf_texts = links
             .headers_footers
             .as_deref()
@@ -523,14 +573,10 @@ fn extract_slides_via_persist(
         // this slide, after the slide's own text, never a slide of its own.
         if let Some((master_id, true)) = links.master {
             let runs = match master_runs.get(&master_id) {
-                Some(runs) => {
-                    // A copy for another slide is charged like any copy.
-                    if !text_budget.charge(runs.iter().map(|r| r.text.len()).sum()) {
-                        slides_cut_by_budget = true;
-                        break;
-                    }
-                    runs.clone()
-                },
+                // A copy for another slide is charged like any copy, with its
+                // formatting; one that does not fit is left off this slide.
+                Some(runs) if text_budget.charge(copy_cost(runs)) => runs.clone(),
+                Some(_) => Vec::new(),
                 None => {
                     let runs = master_static_text(
                         stream,
@@ -555,10 +601,15 @@ fn extract_slides_via_persist(
             };
             slide.text_runs.extend(runs);
         }
-        // The slides read so far stay; the one that does not fit, and the
-        // rest, are left out.
+        // The slides read so far stay; the one whose own text does not fit,
+        // and the rest, are left out. A slide whose own text fits stays
+        // without the copies that did not.
         if text_budget.exhausted() {
             slides_cut_by_budget = true;
+            if own_text_fits {
+                slides.push(slide);
+                slide_links.push((entry.slide_id, links.notes_id_ref));
+            }
             break;
         }
         slides.push(slide);
@@ -571,6 +622,7 @@ fn extract_slides_via_persist(
     // `NotesIdRef`), and each notes page names its slide through
     // `NotesAtom.slideIdRef` — used when the slide's reference is absent.
     if let Some(notes_entries) = notes_entries {
+        // Each notes page's runs, with its furniture when it shows its master.
         let mut by_notes_id: HashMap<u32, Vec<TextRun>> = HashMap::new();
         let mut by_slide_id: HashMap<u32, Vec<TextRun>> = HashMap::new();
         let mut notes_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -581,7 +633,7 @@ fn extract_slides_via_persist(
                     continue;
                 }
             }
-            let Some((runs, slide_id_ref)) = resolve_notes(
+            let Some((mut runs, slide_id_ref, follows_master)) = resolve_notes(
                 stream,
                 dir,
                 entry.persist_id_ref,
@@ -593,6 +645,9 @@ fn extract_slides_via_persist(
             ) else {
                 continue;
             };
+            if follows_master {
+                runs.extend(notes_furniture.iter().cloned());
+            }
             if let Some(sid) = slide_id_ref {
                 by_slide_id.entry(sid).or_insert_with(|| runs.clone());
             }
@@ -605,32 +660,11 @@ fn extract_slides_via_persist(
                 .or_else(|| by_slide_id.get(&slide_id));
             if let Some(runs) = notes {
                 // Many slides can name one notes page; each gets a copy.
-                if !text_budget.charge(runs.iter().map(|r| r.text.len()).sum()) {
+                if !text_budget.charge(copy_cost(runs)) {
                     slides_cut_by_budget = true;
                     break;
                 }
                 slide.text_runs.extend(runs.iter().cloned());
-            }
-        }
-    }
-
-    // The notes/handout header and footer print on every notes page and
-    // handout through the Notes and Handout Masters when shown ([MS-PPT]
-    // `NotesHeadersFootersContainer`). They are never slide text and never a
-    // slide of their own: they go with each slide's notes page.
-    if let Some(hf) = find_child(&doc_children, RT_HEADER_FOOTER, HF_INSTANCE_NOTES) {
-        let texts = shown_header_footer_texts(&hf, true);
-        'slides: for slide in &mut slides {
-            for text in &texts {
-                if !text_budget.charge(text.len()) {
-                    slides_cut_by_budget = true;
-                    break 'slides;
-                }
-                slide.text_runs.push(TextRun {
-                    text_type: TextType::Notes,
-                    text: text.clone(),
-                    ..Default::default()
-                });
             }
         }
     }
@@ -922,6 +956,15 @@ fn shown_slide_header_footer_texts(hf_children: &[u8]) -> Vec<String> {
 /// `fHasHeader`, the footer under `fHasFooter`, the user date under
 /// `fHasDate` + `fHasUserDate` ([MS-PPT] `HeadersFootersAtom`).
 fn shown_header_footer_texts(hf_children: &[u8], with_header: bool) -> Vec<String> {
+    shown_header_footer_parts(hf_children, with_header)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// [`shown_header_footer_texts`], each text with its placeholder role in
+/// the `ST_PlaceholderType` vocabulary: `hdr`, `ftr` or `dt`.
+fn shown_header_footer_parts(hf_children: &[u8], with_header: bool) -> Vec<(&'static str, String)> {
     let mut flags = 0u16;
     let mut user_date = None;
     let mut header = None;
@@ -949,13 +992,13 @@ fn shown_header_footer_texts(hf_children: &[u8], with_header: bool) -> Vec<Strin
     }
     let mut texts = Vec::new();
     if with_header && flags & HF_HAS_HEADER != 0 {
-        texts.extend(header);
+        texts.extend(header.map(|t| ("hdr", t)));
     }
     if flags & HF_HAS_FOOTER != 0 {
-        texts.extend(footer);
+        texts.extend(footer.map(|t| ("ftr", t)));
     }
     if flags & HF_HAS_DATE != 0 && flags & HF_HAS_USER_DATE != 0 {
-        texts.extend(user_date);
+        texts.extend(user_date.map(|t| ("dt", t)));
     }
     texts
 }
@@ -1056,20 +1099,27 @@ fn resolve_notes(
     ole_objects: &HashMap<u32, OleObjectInfo>,
     budget: &mut crate::limits::TextBudget,
     claims: &ContainerClaims,
-) -> Option<(Vec<TextRun>, Option<u32>)> {
+) -> Option<(Vec<TextRun>, Option<u32>, bool)> {
     let offset = dir.resolve(persist_id_ref)?;
     if !claims.claim(offset) {
         return None;
     }
     let children = bounded_container_children(stream, offset, RT_NOTES)?;
-    let slide_id_ref = RecordIter::new(&children)
+    // NotesAtom ([MS-PPT]): slideIdRef (4 bytes), then slideFlags (2 bytes)
+    // whose bit 0, fMasterObjects, says the page shows its master's objects.
+    let notes_atom = RecordIter::new(&children)
         .filter_map(Result::ok)
-        .find(|r| r.header.rec_type == RT_NOTES_ATOM)
-        .and_then(|r| {
-            r.data
-                .get(0..4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        });
+        .find(|r| r.header.rec_type == RT_NOTES_ATOM);
+    let slide_id_ref = notes_atom.as_ref().and_then(|r| {
+        r.data
+            .get(0..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    });
+    // A page without its NotesAtom flags shows nothing of its master.
+    let follows_master = notes_atom
+        .as_ref()
+        .and_then(|r| r.data.get(4))
+        .is_some_and(|flags| flags & 0x01 != 0);
     let mut runs = Vec::new();
     extract_shape_text_in(
         &children,
@@ -1086,7 +1136,7 @@ fn resolve_notes(
         budget,
     );
     runs.retain(|r| r.text_type == TextType::Notes && !r.text.trim().is_empty());
-    Some((runs, slide_id_ref))
+    Some((runs, slide_id_ref, follows_master))
 }
 
 /// Which `Slide` and `Notes` containers may be read.
@@ -2430,6 +2480,40 @@ fn extract_shape_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of a run costs its formatting and links as well as its text,
+    /// so copying a run of many format records onto many slides is charged
+    /// for what it copies.
+    #[test]
+    fn test_copy_cost_counts_formatting_and_links() {
+        let plain = TextRun {
+            text: "Footer".into(),
+            ..Default::default()
+        };
+        assert_eq!(copy_cost(std::slice::from_ref(&plain)), "Footer".len());
+        let formatted = TextRun {
+            para_formats: vec![
+                ParaFormatSpan {
+                    start: 0,
+                    end: 6,
+                    format: Default::default(),
+                };
+                3
+            ],
+            link_ranges: vec![LinkRange {
+                start: 0,
+                end: 6,
+                url: "https://example.com/".into(),
+            }],
+            ..plain.clone()
+        };
+        assert!(
+            copy_cost(&[formatted])
+                >= "Footer".len()
+                    + 3 * std::mem::size_of::<ParaFormatSpan>()
+                    + "https://example.com/".len()
+        );
+    }
 
     fn make_atom(rec_type: u16, instance: u16, data: &[u8]) -> Vec<u8> {
         let ver_instance: u16 = instance << 4;
