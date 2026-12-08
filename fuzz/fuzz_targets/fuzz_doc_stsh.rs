@@ -7,7 +7,8 @@
 // plus the paragraphs' style indexes, so every run reaches the STSH parser, the
 // `istdBase` walk and the heading resolution. Optional character runs carry a
 // fuzzed CHPX (a character style, hidden-text operands), so the hidden-text
-// resolution through paragraph and character styles is reached too. None may
+// resolution through paragraph and character styles is reached too, with the
+// paragraph styles dropped or a gap in them. None may
 // panic, overflow or hang; a malformed sheet must degrade to "no style" and a
 // warning.
 #[path = "../../tests/common/mod.rs"]
@@ -69,6 +70,16 @@ fuzz_target!(|data: &[u8]| {
     // 0), so hidden text is resolved with the paragraph styles unknown.
     if data.len() % 2 == 1 {
         word_doc[0x0106..0x010A].copy_from_slice(&0u32.to_le_bytes());
+    }
+    // A length divisible by three starts the first paragraph's PAPX (the FKP
+    // page after the builder's two FIB pages) two characters late, so some
+    // text belongs to no paragraph and its paragraph style is unknown.
+    if data.len() % 3 == 0 {
+        let at = 2 * 512;
+        if let Some(fc) = word_doc.get_mut(at..at + 4) {
+            let late = u32::from_le_bytes([fc[0], fc[1], fc[2], fc[3]]).wrapping_add(4);
+            fc.copy_from_slice(&late.to_le_bytes());
+        }
     }
     let bytes = build_doc_from_streams(&word_doc, &table);
     if let Ok(doc) = Document::from_reader(Cursor::new(bytes), DocumentFormat::Doc) {
