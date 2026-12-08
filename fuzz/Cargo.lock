@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "office_oxide"
-version = "0.1.17"
+version = "0.1.17+l2w.1"
 dependencies = [
  "aes",
  "atoi_simd",

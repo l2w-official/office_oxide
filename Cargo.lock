@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "office_oxide"
-version = "0.1.17"
+version = "0.1.17+l2w.1"
 dependencies = [
  "aes",
  "atoi_simd",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "office_oxide_cli"
-version = "0.1.17"
+version = "0.1.17+l2w.1"
 dependencies = [
  "clap",
  "libc",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "office_oxide_mcp"
-version = "0.1.17"
+version = "0.1.17+l2w.1"
 dependencies = [
  "office_oxide",
  "serde_json",
