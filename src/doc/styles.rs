@@ -338,9 +338,9 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             base,
             own_outline,
             stk,
-            own_ftc_other: own_chp.as_ref().and_then(|c| c.ftc_other),
-            own_vanish: own_chp.as_ref().and_then(|c| c.vanish_operand),
-            own_vanish_ignored: own_chp.as_ref().is_some_and(|c| c.vanish_ignored),
+            own_ftc_other: own_chp.as_ref().and_then(|(c, _)| c.ftc_other),
+            own_vanish: own_chp.as_ref().and_then(|(c, _)| c.vanish_operand),
+            own_vanish_ignored: own_chp.as_ref().is_some_and(|(_, ignored)| *ignored),
             display_name: None,
         });
         pos += cb_std;
@@ -437,14 +437,16 @@ fn style_inheritance(std: &[u8], cb_std_base: usize) -> (Option<u16>, Option<u8>
 /// `STK_CHARACTER`: `StdfBase.stk` of a character style ([MS-DOC] §2.9.253).
 const STK_CHARACTER: u16 = 2;
 
-/// The character properties a style's own `UpxChpx` states.
+/// The character properties a style's own `UpxChpx` states, and whether it
+/// holds a hidden-text operand that is ignored (see
+/// [`super::sprm::has_ignored_vanish`]).
 ///
 /// After the name come `cupx` `LPUpx` entries (`cbUpx(u16)`, then `cbUpx`
 /// bytes, each starting on an even offset within the `STD`, [MS-DOC] §2.9.258).
 /// A paragraph style holds a `UpxPapx` then a `UpxChpx`; a character style
 /// holds a `UpxChpx` only. The `UpxChpx` is a bare character `grpprl`
 /// ([MS-DOC] §2.9.328). Any bound that does not hold yields `None`.
-fn style_own_chp(std: &[u8], cb_std_base: usize) -> Option<super::sprm::ChpProps> {
+fn style_own_chp(std: &[u8], cb_std_base: usize) -> Option<(super::sprm::ChpProps, bool)> {
     if std.len() < 6 {
         return None;
     }
@@ -470,7 +472,7 @@ fn style_own_chp(std: &[u8], cb_std_base: usize) -> Option<super::sprm::ChpProps
             usize::from(u16::from_le_bytes(std.get(at..at.checked_add(2)?)?.try_into().ok()?));
         let data = std.get(at + 2..(at + 2).checked_add(cb_upx)?)?;
         if index == chpx_index {
-            return Some(extract_chp_props(data));
+            return Some((extract_chp_props(data), super::sprm::has_ignored_vanish(data)));
         }
         at += 2 + cb_upx;
     }
@@ -1454,7 +1456,7 @@ mod tests {
 
     #[test]
     fn test_a_character_style_font_is_read_and_a_cut_style_never_panics() {
-        let style_own_ftc_other = |std: &[u8], cb: usize| style_own_chp(std, cb)?.ftc_other;
+        let style_own_ftc_other = |std: &[u8], cb: usize| style_own_chp(std, cb)?.0.ftc_other;
         let std = char_style_std();
         assert_eq!(style_own_ftc_other(&std, 10), Some(5));
         for cut in 0..std.len() {
