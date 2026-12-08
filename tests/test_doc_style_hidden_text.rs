@@ -128,3 +128,31 @@ fn test_doc_vanish_0x81_over_a_hidden_style_is_shown() {
         }
     }
 }
+
+/// [MS-DOC] `ChpxFkp.crun` goes up to 0x65. A CHPX page of 64 or more runs
+/// was refused whole, so the runs on it lost their own `sprmCFVanish 0x81`
+/// and fell back to their paragraph's hidden style: visible text was hidden.
+#[test]
+fn test_doc_runs_on_a_full_chpx_page_keep_their_own_vanish() {
+    let text = "Shown in a hidden paragraph by its own runs: ninety nine of them, all on one CHPX page, ends here.";
+    // The paragraph and its mark are exactly the 99 runs.
+    assert_eq!(text.len() + 1, 99);
+    let paras = [para(text), para("Secret styled")];
+    let tweaks = FibTweaks {
+        chpx_runs: 99,
+        chpx_runs_per_page: 99,
+        chpx_grpprl: vec![0x3C, 0x08, 0x81],
+        ..Default::default()
+    };
+    let (word_doc, table) =
+        build_streams_with_styles(&paras, &[1, 1], &style_sheet(&styles()), tweaks);
+    let doc = Document::from_reader(
+        Cursor::new(common::build_doc_from_streams(&word_doc, &table)),
+        DocumentFormat::Doc,
+    )
+    .expect("synthetic .doc must parse");
+    for (name, out) in outputs(&doc) {
+        assert!(out.contains(text), "{name} hid runs whose own operand shows them: {out:?}");
+        assert!(!out.contains("Secret"), "{name}: {out:?}");
+    }
+}

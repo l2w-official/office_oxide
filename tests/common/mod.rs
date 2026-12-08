@@ -248,6 +248,8 @@ pub struct FibTweaks {
     pub chpx_runs: usize,
     /// The character property list of each of those runs.
     pub chpx_grpprl: Vec<u8>,
+    /// Runs per CHPX FKP page (`ChpxFkp.crun`); 0 writes 60.
+    pub chpx_runs_per_page: usize,
 }
 
 /// Build a synthetic `.doc`, optionally with subdocuments and FIB tweaks.
@@ -356,9 +358,14 @@ fn build_streams(
     let total_chars = units.len() as u32;
     // Text lives after the FIB pages (0..FIB_PAGES) and the N FKP pages.
     // Text lives after the FIB page (page 0) and the N FKP pages (pages 1..N).
-    // A CHPX FKP page holds at most 63 runs the reader accepts.
-    const CHPX_RUNS_PER_PAGE: usize = 60;
-    let chpx_pages = tweaks.chpx_runs.div_ceil(CHPX_RUNS_PER_PAGE);
+    // Runs per CHPX FKP page: 60 unless the test asks for more ([MS-DOC]
+    // `ChpxFkp.crun` allows up to 0x65).
+    let chpx_runs_per_page = if tweaks.chpx_runs_per_page == 0 {
+        60
+    } else {
+        tweaks.chpx_runs_per_page
+    };
+    let chpx_pages = tweaks.chpx_runs.div_ceil(chpx_runs_per_page);
     let text_offset = ((n + chpx_pages + FIB_PAGES) as u32) * 512;
 
     // ── 0Table stream: CLX (piece table) followed by PlcfBtePapx. ──
@@ -371,7 +378,7 @@ fn build_streams(
     let fc_chpx = table.len() as u32;
     if chpx_pages > 0 {
         for page in 0..=chpx_pages {
-            let cp = (page * CHPX_RUNS_PER_PAGE).min(tweaks.chpx_runs) as u32;
+            let cp = (page * chpx_runs_per_page).min(tweaks.chpx_runs) as u32;
             table.extend_from_slice(&(text_offset + 2 * cp).to_le_bytes());
         }
         for page in 0..chpx_pages {
@@ -463,8 +470,8 @@ fn build_streams(
         word_doc[0x00FA..0x00FE].copy_from_slice(&fc_chpx.to_le_bytes());
         word_doc[0x00FE..0x0102].copy_from_slice(&lcb_chpx.to_le_bytes());
         for page in 0..chpx_pages {
-            let first = page * CHPX_RUNS_PER_PAGE;
-            let crun = (tweaks.chpx_runs - first).min(CHPX_RUNS_PER_PAGE);
+            let first = page * chpx_runs_per_page;
+            let crun = (tweaks.chpx_runs - first).min(chpx_runs_per_page);
             let mut buf = [0u8; 512];
             for k in 0..=crun {
                 let fc = text_offset + 2 * (first + k) as u32;

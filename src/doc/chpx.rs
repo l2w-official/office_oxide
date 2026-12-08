@@ -122,8 +122,13 @@ pub fn parse_chpx_runs(
 
 /// Parse a single 512-byte CHPX FKP page, appending `FkpRun`s to `out`.
 fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpRun>) {
+    // [MS-DOC] `ChpxFkp.crun`: at least 0x01 and at most 0x65, the most
+    // `rgfc` (4 bytes each, one extra) and `rgb` (1 byte each) that fit the
+    // page. 0x1D is the `PapxFkp` bound, not this one: a page of 64 or more
+    // runs is ordinary, and refusing it dropped every run on it.
+    const MAX_CHPX_FKP_RUNS: usize = 0x65;
     let crun = page[511] as usize;
-    if crun == 0 || crun >= 64 {
+    if crun == 0 || crun > MAX_CHPX_FKP_RUNS {
         return;
     }
 
@@ -502,6 +507,27 @@ mod tests {
         assert_eq!(out[2].fc_start, 0x410);
         assert_eq!(out[2].fc_end, 0x411);
         assert!(out[2].grpprl.is_empty(), "rgb[2] == 0 means no CHPX for that run");
+    }
+
+    /// [MS-DOC] `ChpxFkp.crun` goes up to 0x65; a page of 64 or more runs
+    /// was refused whole, so every run on it lost its character properties.
+    #[test]
+    fn test_parse_fkp_page_reads_up_to_0x65_runs() {
+        for crun in [64usize, 0x65] {
+            let mut page = vec![0u8; 512];
+            for k in 0..=crun {
+                page[4 * k..4 * k + 4].copy_from_slice(&(0x400 + k as u32).to_le_bytes());
+            }
+            page[511] = crun as u8;
+            let mut out = Vec::new();
+            parse_fkp_page(&page, &mut out);
+            assert_eq!(out.len(), crun, "crun {crun}");
+        }
+        let mut page = vec![0u8; 512];
+        page[511] = 0x66;
+        let mut out = Vec::new();
+        parse_fkp_page(&page, &mut out);
+        assert!(out.is_empty(), "past 0x65 the page cannot hold its runs");
     }
 
     #[test]
